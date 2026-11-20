@@ -118,3 +118,67 @@ async def test_hung_bar_request_is_cancelled_and_feed_recovers(tmp_path):
     assert provider.resets == 1 and provider.reads == 2
     assert engine.state.market_data_received_at is not None
     assert not broker.orders
+
+
+async def test_range_change_refreshes_discovery_and_discards_inflight_old_scan(tmp_path, at, contract, monkeypatch):
+    import zero_dte.engine as module
+    from zero_dte.models import Bar
+    moment = at
+    store, broker, stop = Store(tmp_path), ReplayBroker(), asyncio.Event()
+    state, _ = store.load()
+    state.settings.max_strike_distance_pct = 2
+    store.save(state, {})
+    scans = []
+    release = asyncio.Event()
+    queued = False
+    class RangeData:
+        name, quality = 'range fixture', 'real'
+        async def bars(self, *_):
+            nonlocal queued
+            if scans == [2] and not queued:
+                store.command(str(uuid.uuid4()), 'settings', {'expected_version': 1,
+                    'settings': Settings(max_strike_distance_pct=5).model_dump()})
+                queued = True
+                release.set()
+            return [Bar(timestamp=moment.replace(second=0, microsecond=0)-timedelta(minutes=1), open=715, high=716,
+                        low=714, close=715, volume=1000)]
+        async def contracts(self, spot, when, *, max_distance_pct):
+            scans.append(max_distance_pct)
+            if max_distance_pct == 2:
+                await release.wait()
+                return [contract.model_copy(update={'strike': 716})]
+            # Let the loop consume this scan before exiting.
+            return [contract.model_copy(update={'strike': 740})]
+        async def quotes(self, *_):
+            return {}
+    original_sleep = asyncio.sleep
+    async def advance(_):
+        nonlocal moment
+        moment += timedelta(seconds=11)
+        with store.connection() as db:
+            count = db.execute("SELECT count(*) FROM commands WHERE status='applied'").fetchone()[0]
+        # A successful 5% scan is recorded before shutdown.
+        import gzip
+        path = tmp_path/'recordings'/f'{at.date().isoformat()}.jsonl.gz'
+        if count and len(scans) >= 2 and path.exists():
+            with gzip.open(path, 'rt') as stream:
+                if any('"max_distance_pct":5.0' in line for line in stream):
+                    stop.set()
+        await original_sleep(.001)
+    # Store.record uses its own clock; point it to the same deterministic session.
+    import zero_dte.storage as storage
+    monkeypatch.setattr(module, 'now_utc', lambda: moment)
+    monkeypatch.setattr(storage, 'now_utc', lambda: moment)
+    monkeypatch.setattr(module.asyncio, 'sleep', advance)
+    engine = await asyncio.wait_for(run_engine(store, broker, RangeData(), stop), 3)
+    assert scans[:2] == [2, 5]
+    import gzip
+    records = []
+    with gzip.open(tmp_path/'recordings'/f'{at.date().isoformat()}.jsonl.gz', 'rt') as stream:
+        import json
+        records = [json.loads(line) for line in stream]
+    scans_saved = [r['payload'] for r in records if r['kind']=='contracts']
+    assert scans_saved and all(r['max_distance_pct'] == 5 for r in scans_saved)
+    assert all(c['strike']==740 for r in scans_saved for c in r['contracts'])
+    assert engine.state.settings.max_strike_distance_pct == 5
+    assert not broker.orders

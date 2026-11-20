@@ -27,6 +27,9 @@ class Model(BaseModel):
     model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
 
 
+MAX_STRIKE_DISTANCE_PCT = 10.0
+
+
 class Settings(Model):
     symbol: Literal["SPY"] = "SPY"
     entry_preset: Literal["confirmed_breakout", "confirmed_transition", "probable_breakout"] = (
@@ -47,7 +50,7 @@ class Settings(Model):
     flatten_time: str = "15:15"
     cooldown_minutes: int = Field(5, ge=0, le=60)
     max_entries_per_day: int = Field(5, ge=1, le=50)
-    max_strike_distance_pct: float = Field(0.5, gt=0, le=2)
+    max_strike_distance_pct: float = Field(5, gt=0, le=MAX_STRIKE_DISTANCE_PCT)
     max_spread_absolute: float = Field(0.05, gt=0, le=0.25)
     max_spread_pct: float = Field(10, gt=0, le=30)
     estimated_fee_per_side: float = Field(0.03, ge=0, le=5)

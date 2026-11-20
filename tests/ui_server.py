@@ -15,6 +15,7 @@ root = Path(tempfile.mkdtemp(prefix="zero-dte-ui-"))
 app = create_app(root, password="browser-test-password", frontend=Path("frontend/dist"))
 broker = ReplayBroker()
 engine = Engine(app.state.store, broker)
+live_price: float | None = None
 s = engine.state
 s.provider, s.feed_quality = "Browser test fixture", "synthetic"
 s.connected, s.reconciled = True, True
@@ -42,6 +43,10 @@ async def lifespan(_):
             await engine.commands(now_utc())
             if not s.position and not s.order and s.flatten_requested:
                 s.flatten_requested = False
+            if live_price is not None:
+                at = now_utc()
+                engine.observe_spot(SpotQuote(price=live_price, timestamp=at,
+                                             source="Browser fixture", quality="synthetic"), at)
             s.heartbeat = now_utc()
             engine.persist()
             await asyncio.sleep(.1)
@@ -101,6 +106,8 @@ async def bias_case(body: dict):
 
 @app.post("/__test/live-quote")
 async def live_quote(body: dict):
+    global live_price
+    live_price = body["price"]
     at = now_utc()
     engine.observe_spot(SpotQuote(price=body["price"], timestamp=at,
                                  source="Browser fixture", quality="synthetic"), at)

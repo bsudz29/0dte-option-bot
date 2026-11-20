@@ -86,3 +86,18 @@ def test_backtests_reject_traversal_and_bound_queue(client, tmp_path):
     identifier = queued.json()["id"]
     assert client.post(f"/api/backtests/{identifier}/cancel", headers=headers).status_code == 200
     assert client.post("/api/backtests", json=body, headers=headers).status_code == 202
+
+
+def test_wider_range_can_be_saved_without_loosening_other_limits(client):
+    headers = login(client)
+    body = {'id': str(uuid.uuid4()), 'expected_version': 1,
+            'settings': Settings(max_strike_distance_pct=10).model_dump()}
+    assert client.put('/api/settings', json=body, headers=headers).status_code == 202
+    queued = client.app.state.store.queued()[0]
+    import json
+    saved = json.loads(queued['payload'])['settings']
+    assert saved['max_strike_distance_pct'] == 10
+    assert saved['max_premium'] == 60 and saved['daily_loss_limit'] == 20
+    body['id'] = str(uuid.uuid4())
+    body['settings']['max_strike_distance_pct'] = 10.01
+    assert client.put('/api/settings', json=body, headers=headers).status_code == 422

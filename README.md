@@ -151,3 +151,10 @@ calling a deployment production-validated.
 Discover actual expiration calendars before enabling QQQ, IWM, or individual stocks.
 NY/MOC/ASIAN snapshots, live Robinhood execution, and multi-position trading are not
 part of this release. There is intentionally no live-mode switch in the dashboard.
+
+The contract strike search defaults to **5% above and below SPY**, configurable up to
+**10%** in Strategy → Maximum distance from spot. The active range is sent to contract
+discovery and used again for quote selection and entry checks. A range change refreshes
+discovery on the next data poll; saved settings persist across restarts. Existing
+positions retain their entry-time settings, and changes apply to the next position.
+The premium cap, spread/liquidity checks, and daily-loss limits remain separate filters.

@@ -243,10 +243,10 @@ function Strategy({data, save, busy}: {data: Snapshot; save: (settings: Settings
       {number('lookback', 'Trend lookback', 20, 200, 1, 'bars')}{number('momentum_bars', 'Momentum window', 2, 10, 1, 'bars')}
       <label className="check-field"><input type="checkbox" checked={draft.extended_hours} onChange={e => field('extended_hours', e.target.checked)}/>Include extended-hours candles</label>
     </div></section><section className="panel"><div className="panel-head"><h2>Contract quality</h2><Settings2 size={17}/></div><div className="fields">
-      {number('max_strike_distance_pct', 'Maximum distance from spot', .01, 2, .01, '%')}{number('max_spread_absolute', 'Maximum absolute spread', .01, .25, .01, '$')}
+      {number('max_strike_distance_pct', 'Maximum distance from spot', .01, 10, .01, '%')}{number('max_spread_absolute', 'Maximum absolute spread', .01, .25, .01, '$')}
       {number('max_spread_pct', 'Maximum relative spread', 1, 30, .1, '%')}{number('quote_max_age_seconds', 'Maximum quote age', 1, 60, 1, 'sec')}
       {number('estimated_fee_per_side', 'Estimated fee per side', 0, 5, .01, '$')}
-    </div></section></div>
+    </div><div className="panel-note">Strike distance applies above and below SPY’s price. Premium and spread limits still apply.</div></section></div>
     <div className="save-bar"><div><strong>{data.position || data.order ? 'Open trade settings stay locked' : 'Changes apply to the next position'}</strong><p>{stale ? 'Another session changed settings. Reload before saving.' : data.pending_settings ? 'A saved configuration is waiting for the current position to close.' : 'Saved changes are validated and acknowledged by the engine.'}</p></div>
       <div className="save-actions"><button type="button" disabled={!dirty || busy} onClick={() => {setDirty(false); setDraft({...data.pending_settings || data.settings}); setVersion(data.settings_revision);}}>Reset edits</button><button className="primary" disabled={!dirty || busy || stale}>{busy ? 'Sending…' : 'Save settings'}<Check size={16}/></button></div></div>
   </form>;

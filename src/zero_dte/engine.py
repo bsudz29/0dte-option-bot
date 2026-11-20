@@ -398,6 +398,7 @@ async def run_engine(store: Store, broker: Broker, provider, stop: asyncio.Event
     bars_task: asyncio.Task | None = None
     bars_revision = s.settings_revision
     contracts_task: asyncio.Task | None = None
+    requested_contract_distance: float | None = None
     live_task: asyncio.Task | None = None
     last_live = now_utc()-timedelta(days=1)
     exiting = False
@@ -463,10 +464,13 @@ async def run_engine(store: Store, broker: Broker, provider, stop: asyncio.Event
                 last_live = at
             if contracts_task and contracts_task.done():
                 try:
-                    contracts = contracts_task.result()
-                    store.record("contracts", {"known_at": now_utc().isoformat(), "contracts": [
-                        c.model_dump(mode="json") for c in contracts
-                    ]})
+                    found = contracts_task.result()
+                    if requested_contract_distance == s.settings.max_strike_distance_pct:
+                        contracts = found
+                        store.record("contracts", {"known_at": now_utc().isoformat(),
+                            "max_distance_pct": requested_contract_distance, "contracts": [
+                                c.model_dump(mode="json") for c in contracts
+                            ]})
                 finally:
                     contracts_task = None
             if bars_task and bars_task.done():
@@ -476,9 +480,13 @@ async def run_engine(store: Store, broker: Broker, provider, stop: asyncio.Event
                     s.connected = True
                     if bars:
                         spot = bars[-1].close
-                        if ((at - last_contracts).total_seconds() >= 60 and not s.position
-                            and contracts_task is None):
-                            contracts_task = asyncio.create_task(provider.contracts(spot, at))
+                        if (((at - last_contracts).total_seconds() >= 60
+                             or requested_contract_distance != s.settings.max_strike_distance_pct)
+                            and not s.position and contracts_task is None):
+                            requested_contract_distance = s.settings.max_strike_distance_pct
+                            contracts_task = asyncio.create_task(provider.contracts(
+                                spot, at, max_distance_pct=requested_contract_distance
+                            ))
                             last_contracts = at
                         if not s.position and not s.paused:
                             candidates = [c.symbol for c in contracts if abs(c.strike - spot) / spot

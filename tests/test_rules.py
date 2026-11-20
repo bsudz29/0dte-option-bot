@@ -98,3 +98,30 @@ def test_settings_validation_and_timezone(at):
     with pytest.raises(ValidationError):
         Settings(symbol="QQQ")
     assert session_times(at, Settings())[0].hour == 9
+
+
+@pytest.mark.parametrize('distance', [5, 10])
+@pytest.mark.parametrize('kind,direction,strike', [('call', 'long', 750), ('put', 'short', 680)])
+def test_wider_range_still_requires_affordability_spread_and_freshness(at, contract, quote, distance, kind, direction, strike):
+    far = contract.model_copy(update={'strike': strike, 'kind': kind})
+    state = EngineState(settings=Settings(max_strike_distance_pct=distance))
+    def choose(q=quote):
+        return choose_contract([far], {q.symbol: q}, direction=direction, spot=715, at=at, state=state)
+    assert choose()
+    state.settings.max_strike_distance_pct = 2
+    assert choose() is None
+    state.settings.max_strike_distance_pct = distance
+    assert choose(quote.model_copy(update={'bid': .60, 'ask': .61})) is None
+    assert choose(quote.model_copy(update={'bid': .40})) is None
+    assert choose(quote.model_copy(update={'timestamp': at-timedelta(seconds=11)})) is None
+    assert choose(quote.model_copy(update={'ask_size': 0})) is None
+    state.realized = -15
+    assert choose() is None  # Remaining daily loss budget still applies.
+
+
+def test_distance_validation_supports_ten_percent_but_bounds_the_search():
+    assert Settings().max_strike_distance_pct == 5
+    assert Settings(max_strike_distance_pct=10).max_strike_distance_pct == 10
+    for invalid in [0, -1, 10.01, float('nan'), float('inf')]:
+        with pytest.raises(ValidationError):
+            Settings(max_strike_distance_pct=invalid)

@@ -14,7 +14,7 @@ from mcp.client.auth import OAuthClientProvider
 from mcp.client.streamable_http import streamable_http_client
 from mcp.shared.auth import OAuthClientInformationFull, OAuthClientMetadata, OAuthToken
 
-from .models import Bar, Contract, Quote, SpotQuote, now_utc
+from .models import MAX_STRIKE_DISTANCE_PCT, Bar, Contract, Quote, SpotQuote, now_utc
 from .rules import ET
 
 
@@ -22,10 +22,17 @@ class MarketDataProvider(Protocol):
     name: str
     quality: str
     async def bars(self, since: datetime | None, at: datetime) -> list[Bar]: ...
-    async def contracts(self, spot: float, at: datetime) -> list[Contract]: ...
+    async def contracts(self, spot: float, at: datetime, *, max_distance_pct: float = 5) -> list[Contract]: ...
     async def quotes(self, symbols: list[str]) -> dict[str, Quote]: ...
     async def spot_quote(self) -> SpotQuote: ...
     async def close(self) -> None: ...
+
+
+def strike_bounds(spot: float, max_distance_pct: float) -> tuple[float, float]:
+    if not 0 < max_distance_pct <= MAX_STRIKE_DISTANCE_PCT:
+        raise ValueError("Unsupported contract strike distance")
+    fraction = max_distance_pct / 100
+    return spot * (1-fraction), spot * (1+fraction)
 
 
 def stock_bar(raw: dict) -> Bar:
@@ -76,11 +83,12 @@ class AlpacaData:
             params["page_token"] = token
         raise ValueError("Bar pagination exceeded safe bound")
 
-    async def contracts(self, spot, at):
+    async def contracts(self, spot, at, *, max_distance_pct=5):
+        lower, upper = strike_bounds(spot, max_distance_pct)
         day = at.astimezone(ET).date()
         params = {"underlying_symbols": "SPY", "expiration_date": day.isoformat(),
-                  "status": "active", "strike_price_gte": str(spot * 0.98),
-                  "strike_price_lte": str(spot * 1.02), "limit": 1000}
+                  "status": "active", "strike_price_gte": str(lower),
+                  "strike_price_lte": str(upper), "limit": 1000}
         result = []
         for _ in range(10):
             response = await self.client.get("https://paper-api.alpaca.markets/v2/options/contracts",
@@ -331,7 +339,8 @@ class RobinhoodData:
             raise RuntimeError("No timestamped SPY trade is available")
         return max(candidates, key=lambda quote: quote.timestamp)
 
-    async def contracts(self, spot, at):
+    async def contracts(self, spot, at, *, max_distance_pct=5):
+        lower, upper = strike_bounds(spot, max_distance_pct)
         day = at.astimezone(ET).date()
         chains = await self.call("get_option_chains", {"underlying_symbol": "SPY"})
         result = []
@@ -354,7 +363,7 @@ class RobinhoodData:
                         or item.get("type") not in {"call", "put"}):
                         continue
                     strike = float(item["strike_price"])
-                    if abs(strike - spot) / spot > 0.02:
+                    if not lower <= strike <= upper:
                         continue
                     letter = "C" if item["type"] == "call" else "P"
                     symbol = f"SPY{day:%y%m%d}{letter}{round(strike * 1000):08d}"

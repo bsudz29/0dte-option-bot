@@ -127,3 +127,9 @@ Contract discovery omits the upstream `tradability` query parameter: it has retu
 empty results for valid SPY chains. The adapter still requires each returned instrument
 to be active, tradable, the requested SPY equity chain, and the same-day expiration.
 An empty universe is reported separately from contracts failing premium/spread limits.
+
+Strike-distance settings support (0, 10]% per side, defaulting to 5%. Both market-data
+adapters use the active setting; no fixed 2% discovery cutoff remains. The engine
+refreshes discovery after a range change and discards in-flight scans for an obsolete
+range. A wider universe can increase quote-request latency; per-contract freshness
+checks still reject stale quotes. Restarting preserves the saved range.

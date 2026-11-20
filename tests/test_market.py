@@ -191,3 +191,38 @@ async def test_contract_discovery_filters_locally_and_keeps_pagination(tmp_path,
     assert all(c.tradable and c.multiplier == 100 for c in contracts)
     assert all('tradability' not in args for name, args in calls if name == 'get_option_instruments')
     assert len(provider.ids) == 2
+
+
+@pytest.mark.parametrize('distance', [2, 5, 10])
+async def test_alpaca_discovery_uses_requested_strike_range(at, distance):
+    async def handler(request):
+        assert request.url.path.endswith('/options/contracts')
+        assert float(request.url.params['strike_price_gte']) == pytest.approx(100*(1-distance/100))
+        assert float(request.url.params['strike_price_lte']) == pytest.approx(100*(1+distance/100))
+        assert request.url.params['expiration_date'] == at.date().isoformat()
+        return httpx.Response(200, json={'option_contracts': []})
+    provider = AlpacaData('key', 'secret', transport=httpx.MockTransport(handler))
+    assert await provider.contracts(100, at, max_distance_pct=distance) == []
+    await provider.close()
+
+
+@pytest.mark.parametrize('distance,expected', [
+    (2, {100}), (5, {95, 97, 100, 103, 105}),
+    (10, {90, 94.99, 95, 97, 100, 103, 105, 105.01, 110}),
+])
+async def test_robinhood_range_expands_discovery_and_preserves_boundaries(tmp_path, at, distance, expected):
+    provider = RobinhoodData(tmp_path)
+    day = at.date().isoformat()
+    strikes = [90, 94.99, 95, 97, 100, 103, 105, 105.01, 110, 111]
+    async def call(name, arguments):
+        if name == 'get_option_chains':
+            return {'chains': [{'id': 'spy-chain', 'expiration_dates': [day]}]}
+        return {'instruments': [{'id': str(strike), 'chain_id': 'spy-chain',
+            'chain_symbol': 'SPY', 'expiration_date': day, 'state': 'active',
+            'tradability': 'tradable', 'underlying_type': 'equity', 'type': 'call',
+            'strike_price': str(strike), 'trade_value_multiplier': '100',
+            'min_ticks': {'above_tick': '.01', 'below_tick': '.01', 'cutoff_price': '0'}}
+            for strike in strikes]}
+    provider.call = call
+    found = await provider.contracts(100, at, max_distance_pct=distance)
+    assert {c.strike for c in found} == expected

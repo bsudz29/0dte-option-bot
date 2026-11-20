@@ -15,12 +15,14 @@ test('sign in, navigation, saved settings, acknowledgments, and sign out', async
   await page.getByRole('radio', {name: 'Probable + breakout'}).check();
   await expect(page.getByLabel('Require aligned trend, VWAP, and EMAs')).toBeChecked();
   await page.getByLabel('Distance below highest bid').fill('8');
+  await page.getByLabel('Maximum distance from spot').fill('10');
   await page.getByRole('button', {name: 'Save settings'}).click();
   await expect(page.getByRole('status')).toContainText('Engine acknowledged', {timeout: 10000});
   await page.reload();
   await page.getByRole('button', {name: 'Strategy', exact: true}).click();
   await expect(page.getByRole('radio', {name: 'Probable + breakout'})).toBeChecked();
   await expect(page.getByLabel('Distance below highest bid')).toHaveValue('8');
+  await expect(page.getByLabel('Maximum distance from spot')).toHaveValue('10');
   await expect(page.getByLabel('Require aligned trend, VWAP, and EMAs')).toBeChecked();
   await page.getByRole('button', {name: 'Activity', exact: true}).click();
   await expect(page.getByRole('heading', {name: 'Command acknowledgments'})).toBeVisible();
