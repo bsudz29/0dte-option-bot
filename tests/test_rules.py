@@ -4,7 +4,7 @@ import pytest
 from pydantic import ValidationError
 
 from zero_dte.models import Bar, Bias, EngineState, Position, Settings
-from zero_dte.rules import choose_contract, entry_block, exit_reason, qualifying, session_times
+from zero_dte.rules import ET, choose_contract, entry_block, exit_reason, qualifying, session_times
 
 
 def position(contract, at):
@@ -12,13 +12,35 @@ def position(contract, at):
                     settings=Settings(), config_version=1)
 
 
-def test_early_close_and_holiday(at):
-    shortened = at.replace(day=27)
-    times = session_times(shortened, Settings())
-    assert times[1].strftime("%H:%M") == "12:00"
-    assert times[2].strftime("%H:%M") == "12:15"
+def test_closed_sessions(at):
     assert session_times(at.replace(day=26), Settings()) is None  # Thanksgiving
     assert session_times(at.replace(day=21), Settings()) is None  # Saturday
+
+
+@pytest.mark.parametrize("day,saved_times,end,flatten", [
+    (19, {}, "15:30", "15:45"),
+    (27, {}, "12:30", "12:45"),  # Friday after Thanksgiving
+    (19, {"entry_end": "15:00", "flatten_time": "15:15"}, "15:00", "15:15"),
+    (27, {"entry_end": "12:00", "flatten_time": "12:15"}, "12:00", "12:15"),
+])
+def test_entry_and_exit_cutoffs(at, contract, day, saved_times, end, flatten):
+    settings = Settings(max_hold_minutes=30, **saved_times)
+    state = EngineState(paused=False, reconciled=True, connected=True,
+                        feed_quality="real", settings=settings)
+    local = at.astimezone(ET).replace(day=day)
+    times = session_times(local, settings)
+    assert times is not None
+    assert [time.strftime("%H:%M") for time in times] == ["09:35", end, flatten]
+    _, stop_entries, begin_closing = times
+    last_entry = stop_entries - timedelta(seconds=1)
+    assert entry_block(state, last_entry.astimezone(at.tzinfo)) is None
+    assert entry_block(state, stop_entries.astimezone(at.tzinfo)) == "Outside entry window"
+
+    position = Position(contract=contract.model_copy(update={"expiration": local.date()}),
+                        entry_price=.5, entry_time=last_entry, entry_fee=.03,
+                        settings=settings, config_version=1)
+    assert exit_reason(position, None, begin_closing - timedelta(seconds=1), Bias()) is None
+    assert exit_reason(position, None, begin_closing, Bias()) == "Session cutoff"
 
 
 @pytest.mark.parametrize("preset,conviction,expected", [

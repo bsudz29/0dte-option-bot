@@ -44,8 +44,10 @@ def session_times(at: datetime, config: Settings) -> tuple[datetime, datetime, d
         hour, minute = map(int, text.split(":"))
         return local.replace(hour=hour, minute=minute, second=0, microsecond=0)
 
-    return moment(config.entry_start), min(moment(config.entry_end), close - timedelta(minutes=60)), (
-        min(moment(config.flatten_time), close - timedelta(minutes=45))
+    return (
+        moment(config.entry_start),
+        min(moment(config.entry_end), close - timedelta(minutes=30)),
+        min(moment(config.flatten_time), close - timedelta(minutes=15)),
     )
 
 

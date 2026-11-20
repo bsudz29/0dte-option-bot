@@ -113,3 +113,22 @@ def test_unlimited_daily_count_is_accepted_and_loss_limit_is_retained(client):
     saved = json.loads(client.app.state.store.queued()[0]['payload'])['settings']
     assert saved['max_entries_per_day'] is None
     assert saved['daily_loss_limit'] == 20
+
+
+def test_session_cutoffs_are_exposed_and_validated_on_save(client):
+    headers = login(client)
+    settings = client.get("/api/status").json()["settings"]
+    assert (settings["entry_end"], settings["flatten_time"]) == ("15:30", "15:45")
+
+    def save(**clocks):
+        return client.put("/api/settings", headers=headers, json={
+            "id": str(uuid.uuid4()), "expected_version": 1, "settings": {**settings, **clocks},
+        })
+
+    for clocks in [
+        {"entry_end": "15:31"}, {"flatten_time": "15:46"},
+        {"flatten_time": "15:30"}, {"flatten_time": "15:20"}, {"entry_start": "15:30"},
+    ]:
+        assert save(**clocks).status_code == 422
+    assert client.app.state.store.queued() == []
+    assert save(entry_end="15:30", flatten_time="15:45").status_code == 202

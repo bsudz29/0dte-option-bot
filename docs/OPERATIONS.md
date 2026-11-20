@@ -75,6 +75,16 @@ positions can use fresh Alpaca quotes for closing management. No silent entry-fe
 
 ## State and recovery
 
+The default SPY entry window is 09:35–15:30 Eastern, with 15:30 excluded.
+Session closing begins at 15:45. These defaults use the 15:30 opening cutoff for
+same-day SPY options published by [Alpaca](https://docs.alpaca.markets/us/docs/options-expiration-0-dte-faq-1)
+and [Robinhood](https://robinhood.com/us/en/support/articles/options-trading-hours/).
+Stops, the maximum holding time, and other exit rules can close a trade sooner.
+On shortened sessions, entries stop at least 30 minutes before the exchange close
+and session closing begins at least 15 minutes before it. A 13:00 close therefore
+uses 12:30 and 12:45. Saved earlier times remain valid. Set Stop entries and Begin
+closing in Strategy to extend an existing configuration.
+
 Use a dedicated Alpaca paper account. The engine owns trading-state changes; the API
 only enqueues commands and reads snapshots. SQLite WAL transactions persist position,
 exit state, settings, and fill effects atomically. Every order intent is written before

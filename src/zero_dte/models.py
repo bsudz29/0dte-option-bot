@@ -46,8 +46,8 @@ class Settings(Model):
     trailing_distance_pct: float = Field(10, ge=1, le=50)
     max_hold_minutes: int = Field(10, ge=1, le=60)
     entry_start: str = "09:35"
-    entry_end: str = "15:00"
-    flatten_time: str = "15:15"
+    entry_end: str = "15:30"
+    flatten_time: str = "15:45"
     cooldown_minutes: int = Field(5, ge=0, le=60)
     max_entries_per_day: int | None = Field(None, ge=1, le=50)
     max_strike_distance_pct: float = Field(5, gt=0, le=MAX_STRIKE_DISTANCE_PCT)
@@ -66,8 +66,10 @@ class Settings(Model):
 
     @model_validator(mode="after")
     def valid_window(self) -> Settings:
-        if not "09:30" <= self.entry_start < self.entry_end < self.flatten_time <= "15:15":
-            raise ValueError("Require 09:30 <= entry start < entry end < flatten <= 15:15 ET")
+        if self.entry_end > "15:30":
+            raise ValueError("Entry end must be at or before 15:30 ET")
+        if not "09:30" <= self.entry_start < self.entry_end < self.flatten_time <= "15:45":
+            raise ValueError("Require 09:30 <= entry start < entry end < flatten <= 15:45 ET")
         return self
 
 

@@ -37,7 +37,7 @@ not direct state writes, and an open position retains its entry configuration.
 - $200 internal starting budget, one long call or put, maximum $60 premium.
 - $20 daily-loss trigger including open bid-valued losses and estimated fees.
 - SPY one-minute standard candles, extended hours, LIVE bias, 90/4 inputs.
-- Entries 09:35–15:00 Eastern; closing begins 15:15. Early-close sessions shorten these.
+- Entries 09:35–15:30 Eastern; closing begins 15:45. Early-close sessions shorten these.
 - Confirmed bias + prior-candle breakout by default; change presets in Strategy.
 - Entries also require VWAP/EMA alignment, a matching signed regression slope, and
   confirmed pivot structure that price has not broken. Calls require bullish alignment;
