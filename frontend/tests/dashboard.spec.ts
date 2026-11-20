@@ -68,6 +68,14 @@ test('forming trade samples move the chart without changing closed-candle bias',
   await expect(page.locator('.chart-readout')).toContainText('C 717.75');
   expect(await page.locator('.indicator-reference').innerText()).toBe(bias);
   await expect(page.locator('.chart-sampling-note')).toContainText('Signals use completed candles');
+  const chart = page.getByRole('img', {name: /SPY one-minute candlestick chart/});
+  await chart.focus();
+  await chart.press('ArrowLeft');
+  await expect(page.locator('.chart-readout')).toContainText('Vol 100K');
+  await expect(page.locator('.chart-readout')).not.toContainText('Forming');
+  await chart.press('Escape');
+  await expect(page.locator('.chart-readout')).toContainText('C 717.75');
+  await expect(page.locator('.chart-readout')).not.toContainText('Vol');
   await page.screenshot({path: '../artifacts/forming-candle.png'});
 });
 

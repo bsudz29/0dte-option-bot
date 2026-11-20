@@ -1,1 +1,21 @@
-:root{--bg:#101612;--surface:#18201b;--text:#e4ebe4;--muted:#9caf9f;--line:#303d33;--line-strong:#445348;--accent:#b8dca5;--green:#abd8b6;--red:#e7a393;--amber:#ddc28b;--sans:Inter,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;--mono:"SFMono-Regular",Consolas,"Liberation Mono",monospace;color-scheme:dark}
+:root {
+  color-scheme: light;
+  --bg: #f6f5f1;
+  --surface: #fff;
+  --ink: #21262d;
+  --text: #20242b;
+  --muted: #5b636d;
+  --line: #d9dad6;
+  --line-strong: #9ca1a4;
+  --accent: #284eb9;
+  --blue-wash: #edf2fd;
+  --green: #12635c;
+  --red: #a94335;
+  --amber: #89540d;
+  --sans: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --serif: "STIX Two Text", Georgia, "Times New Roman", serif;
+  --mono: "IBM Plex Mono", "SFMono-Regular", Consolas, "Liberation Mono", monospace;
+  --gutter: clamp(16px, 3.5vw, 56px);
+  --content-width: 1584px;
+  --panel-pad: clamp(16px, 1.5vw, 24px);
+}
