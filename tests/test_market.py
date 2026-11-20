@@ -3,6 +3,7 @@ import json
 from contextlib import asynccontextmanager
 from datetime import timedelta
 from types import SimpleNamespace
+from zoneinfo import ZoneInfo
 
 import httpx
 import pytest
@@ -155,3 +156,38 @@ async def test_initial_connection_failure_can_be_retried(tmp_path, monkeypatch):
     await provider.start()
     assert count == 2 and provider.session is not None
     await provider.close()
+
+
+async def test_contract_discovery_filters_locally_and_keeps_pagination(tmp_path, at):
+    provider = RobinhoodData(tmp_path)
+    day = at.astimezone(ZoneInfo('America/New_York')).date().isoformat()
+    base = {'id': 'call-id', 'chain_id': 'chain-id', 'chain_symbol': 'SPY',
+            'expiration_date': day, 'state': 'active', 'tradability': 'tradable',
+            'underlying_type': 'equity', 'strike_price': '715.0000', 'type': 'call',
+            'trade_value_multiplier': '100',
+            'min_ticks': {'above_tick': '.01', 'below_tick': '.01', 'cutoff_price': '0'}}
+    calls = []
+    async def call(name, arguments):
+        calls.append((name, dict(arguments)))
+        if name == 'get_option_chains':
+            return {'chains': [{'id': 'chain-id', 'expiration_dates': [day]}]}
+        # Reproduces the provider behavior that silently emptied the bot's universe.
+        if 'tradability' in arguments:
+            return {'instruments': []}
+        assert arguments['state'] == 'active'
+        if arguments.get('cursor'):
+            assert arguments['cursor'] == 'opaque-next-page'
+            return {'instruments': [{**base, 'id': 'put-id', 'type': 'put'}]}
+        invalid = [None]
+        for field, value in [('tradability', 'untradable'), ('state', 'inactive'),
+                             ('chain_symbol', 'QQQ'), ('expiration_date', '2000-01-01'),
+                             ('chain_id', 'other'), ('underlying_type', 'index'), ('type', 'unknown')]:
+            invalid.append({**base, field: value})
+        return {'instruments': [base, *invalid], 'next': 'opaque-next-page'}
+    provider.call = call
+    contracts = await provider.contracts(715, at)
+    assert len(contracts) == 2
+    assert {c.kind for c in contracts} == {'call', 'put'}
+    assert all(c.tradable and c.multiplier == 100 for c in contracts)
+    assert all('tradability' not in args for name, args in calls if name == 'get_option_instruments')
+    assert len(provider.ids) == 2

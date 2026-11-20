@@ -339,10 +339,20 @@ class RobinhoodData:
             if day.isoformat() not in (chain.get("expiration_dates") or []):
                 continue
             params = {"chain_id": chain["id"], "expiration_dates": day.isoformat(),
-                      "state": "active", "tradability": "tradable"}
+                      "state": "active"}
             for _ in range(20):
                 raw = await self.call("get_option_instruments", params)
                 for item in raw.get("instruments") or []:
+                    # The upstream tradability query filter can return an empty chain.
+                    # Enforce eligibility locally on every returned instrument instead.
+                    if (not item or item.get("state") != "active"
+                        or item.get("tradability") != "tradable"
+                        or item.get("chain_id") != chain["id"]
+                        or item.get("chain_symbol") != "SPY"
+                        or item.get("expiration_date") != day.isoformat()
+                        or item.get("underlying_type") != "equity"
+                        or item.get("type") not in {"call", "put"}):
+                        continue
                     strike = float(item["strike_price"])
                     if abs(strike - spot) / spot > 0.02:
                         continue

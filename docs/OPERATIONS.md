@@ -122,3 +122,8 @@ The engine also cancels historical requests lasting over 45s, marks the feed dis
 and retries. Inspect the last bar time as well as heartbeat: a healthy heartbeat alone
 does not establish a fresh market feed. An OAuth expiration requiring consent still needs
 `robinhood-login`; never paste tokens into logs or GitHub.
+
+Contract discovery omits the upstream `tradability` query parameter: it has returned
+empty results for valid SPY chains. The adapter still requires each returned instrument
+to be active, tradable, the requested SPY equity chain, and the same-day expiration.
+An empty universe is reported separately from contracts failing premium/spread limits.

@@ -332,6 +332,12 @@ class Engine:
         if not signal or was_qualifying:
             s.skip_reason = "Waiting for a new qualifying signal"
             return
+        if not contracts:
+            s.skip_reason = "No eligible SPY 0DTE contracts returned by market-data provider"
+            return
+        if not quotes:
+            s.skip_reason = "No option quotes returned for eligible contracts"
+            return
         selected = choose_contract(contracts, quotes, direction=s.bias.direction, spot=bar.close,
                                    at=at, state=s)
         if selected is None:
