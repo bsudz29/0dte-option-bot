@@ -1,0 +1,58 @@
+name: zero-dte
+
+x-service: &service
+  image: 0dte-option-bot:local
+  build: .
+  user: "${BOT_UID:-1000}:${BOT_GID:-1000}"
+  env_file: .env
+  environment:
+    DATA_DIR: /data
+    API_HOST: 0.0.0.0
+    OPENBLAS_NUM_THREADS: "1"
+    OMP_NUM_THREADS: "1"
+  volumes:
+    - ./data:/data
+  read_only: true
+  tmpfs:
+    - /tmp:size=32m,mode=1777
+  cap_drop: [ALL]
+  security_opt: [no-new-privileges:true]
+  pids_limit: 64
+  restart: unless-stopped
+  logging:
+    driver: json-file
+    options:
+      max-size: 5m
+      max-file: "2"
+
+services:
+  api:
+    <<: *service
+    command: [python, -m, zero_dte.cli, api]
+    ports:
+      - "${BIND_IP:-127.0.0.1}:${DASHBOARD_PORT:-8080}:8080"
+    mem_limit: 160m
+    cpus: 0.5
+    healthcheck:
+      test: [CMD, python, -c, "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/healthz',timeout=3)"]
+      interval: 20s
+      timeout: 5s
+      retries: 3
+  engine:
+    <<: *service
+    command: [python, -m, zero_dte.cli, engine]
+    mem_limit: 224m
+    cpus: 1.0
+    stop_grace_period: 90s
+    healthcheck:
+      test: [CMD, python, -c, "from zero_dte.storage import Store; from zero_dte.models import now_utc; s,_=Store('/data').load(); assert s.heartbeat and (now_utc()-s.heartbeat).total_seconds()<30"]
+      interval: 20s
+      timeout: 5s
+      retries: 3
+  worker:
+    <<: *service
+    profiles: [research]
+    command: [python, -m, zero_dte.cli, worker]
+    mem_limit: 224m
+    cpus: 0.75
+    stop_grace_period: 10s

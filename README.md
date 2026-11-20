@@ -1,0 +1,131 @@
+# Intraday · SPY paper bot
+
+A paper-only SPY 0DTE scalper with a private dashboard, the supplied Bias Dashboard
+calculation port, and a historical quote replay engine. **This is experimental software;
+no profitable strategy or guaranteed loss cap is implied.**
+
+## Start with Docker
+
+```sh
+./scripts/bot init
+# Edit .env: set a unique DASHBOARD_PASSWORD (16+ characters).
+# Add ALPACA_API_KEY and ALPACA_SECRET_KEY from your dedicated paper account.
+./scripts/bot start
+```
+
+Open [the dashboard](http://localhost:8080). The engine starts paused. Inspect the data
+feed and reconciliation status, then use **Resume bot**. Missing credentials leave an
+explicit setup message; the app never invents fills or market data.
+
+```sh
+./scripts/bot status
+./scripts/bot logs
+./scripts/bot stop
+./scripts/bot backup
+```
+
+Stopping the engine requests a flatten and waits up to 60 seconds; Docker allows 90
+seconds. A network outage, closed market, process kill, or host failure can leave a
+broker position open. Verify the dedicated paper account after unresolved shutdowns.
+
+The API does not own the trading loop. Browser refreshes, closed tabs, settings forms,
+and backtest requests cannot stop position management. Settings are engine commands,
+not direct state writes, and an open position retains its entry configuration.
+
+## First-run behavior
+
+- $200 internal starting budget, one long call or put, maximum $60 premium.
+- $20 daily-loss trigger including open bid-valued losses and estimated fees.
+- SPY one-minute standard candles, extended hours, LIVE bias, 90/4 inputs.
+- Entries 09:35–15:00 Eastern; closing begins 15:15. Early-close sessions shorten these.
+- Confirmed bias + prior-candle breakout by default; change presets in Strategy.
+- Initial stop 15%; trail activates at +15%, follows highest bid by 10%; maximum hold 10 min.
+- Five filled entries per day, five-minute cooldown. No same-signal duplicate entries.
+- Nearest qualifying strike within 0.5% of SPY; spread <= $0.05 and <= 10% of midpoint.
+- Liquidity checks require positive, fresh, noncrossed bid/ask and at least one contract
+  at each side. No delta filter: Alpaca's 0DTE Greeks can be absent.
+
+Affordability and filters may produce **no trades**, especially with $60 in premium.
+The bot never widens these limits automatically. Fees default to an **estimate** of
+$0.03 per side; set the actual schedule before relying on net results.
+
+The internal $200 ledger does not override the broker's account restrictions or buying
+power. A separate paper account must have no unrelated positions/orders. All submission
+URLs are hardcoded to Alpaca **paper**. No Robinhood live-order adapter exists.
+
+## Choose market data
+
+Default `MARKET_DATA_PROVIDER=alpaca`, stock feed `iex`, option feed `indicative`.
+This is an engineering profile, not consolidated scalping data. Entries are blocked
+until `ALLOW_INDICATIVE_PAPER=true` is explicitly set for plumbing tests, or a real
+feed is selected. Delayed bars are recorded but never used as current entry signals.
+No subscription is purchased automatically.
+
+For subscribed Alpaca data, set `ALPACA_STOCK_FEED=sip` and `ALPACA_OPTION_FEED=opra`.
+Requests specify their feed; there is no hidden subscription fallback.
+
+For your Robinhood MCP account, see [standalone OAuth setup](docs/OPERATIONS.md).
+The chat's existing connection does **not** authenticate a Docker container. The
+adapter allows only four market-data tools and stores OAuth tokens locally with
+0600 permissions. A standalone market-hours freshness test is still required before
+using it for scalping evaluation. Alpaca remains the execution broker.
+
+Different vendors' OHLCV and warmup histories can give different bias readings.
+The Python port preserves the source calculations, including its whole-window
+regression span, five-bar pivot delay, Pine-style positive rounding, and +/-1 vote
+clamp. It evaluates closed candles; TradingView's forming candle can change intrabar.
+Independent TradingView export comparisons remain necessary to certify numerical parity.
+See [indicator attribution](THIRD_PARTY_NOTICES.md).
+
+## Backtests and replay
+
+Read [the dataset schema and methodology](docs/BACKTESTS.md). Put datasets under
+`data/datasets`, open Strategy lab, and start the separate worker:
+
+```sh
+./scripts/bot research
+```
+
+On the 1 GB Pi, backtesting requires a paused, flat bot and runs outside regular market
+hours. Resume is blocked while a job is queued/running. On a larger development host,
+set `PI_LOW_MEMORY=false`; engine and worker still remain separate processes.
+
+Options P&L is withheld if real quote coverage is absent/incomplete, stale holding
+quotes are encountered, or an order/position remains unresolved at the dataset end.
+Alpaca's documented historical options endpoints do not supply the required historical
+bid/ask stream; import a suitable dataset rather than infer fills from option bars.
+
+## Local development
+
+Python 3.12–3.14, Node 24, and pnpm 11.25.0:
+
+```sh
+uv sync --extra dev
+pnpm --dir frontend install --frozen-lockfile
+pnpm --dir frontend build
+./scripts/bot init
+# Edit .env. For local commands set DATA_DIR=data instead of /data.
+uv run zero-dte api
+# In another terminal, sharing the same DATA_DIR:
+uv run zero-dte engine
+```
+
+For hot reload, `pnpm --dir frontend dev` proxies API traffic to port 8080.
+Keep the API at localhost; use Docker's `BIND_IP` for controlled Pi exposure.
+
+```sh
+uv run ruff check src tests
+uv run pytest -q
+pnpm --dir frontend test
+```
+
+GitHub Actions checks backend behavior, builds the UI, runs browser tests, and builds
+AMD64/ARM64 images. [Operations](docs/OPERATIONS.md) covers Tailscale, backups, incident
+handling, memory limits, and recovery. CI and hardware checks must be observed before
+calling a deployment production-validated.
+
+## Later releases
+
+Discover actual expiration calendars before enabling QQQ, IWM, or individual stocks.
+NY/MOC/ASIAN snapshots, live Robinhood execution, and multi-position trading are not
+part of this release. There is intentionally no live-mode switch in the dashboard.

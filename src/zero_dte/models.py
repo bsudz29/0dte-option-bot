@@ -1,0 +1,239 @@
+from __future__ import annotations
+
+import math
+from datetime import UTC, date, datetime, timedelta
+from decimal import ROUND_DOWN, ROUND_UP, Decimal
+from typing import Literal
+
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+
+
+def now_utc() -> datetime:
+    return datetime.now(UTC)
+
+
+def money(value: float) -> float:
+    return float(Decimal(str(value)).quantize(Decimal("0.01")))
+
+
+def tick_price(value: float, tick: float, *, buy: bool) -> float:
+    unit = Decimal(str(tick))
+    return float((Decimal(str(value)) / unit).to_integral_value(
+        rounding=ROUND_UP if buy else ROUND_DOWN
+    ) * unit)
+
+
+class Model(BaseModel):
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+
+
+class Settings(Model):
+    symbol: Literal["SPY"] = "SPY"
+    entry_preset: Literal["confirmed_breakout", "confirmed_transition", "probable_breakout"] = (
+        "confirmed_breakout"
+    )
+    extended_hours: bool = True
+    lookback: int = Field(90, ge=20, le=200)
+    momentum_bars: int = Field(4, ge=2, le=10)
+    max_premium: float = Field(60, gt=0, le=200)
+    daily_loss_limit: float = Field(20, gt=0, le=200)
+    initial_stop_pct: float = Field(15, ge=1, le=80)
+    trailing_activation_pct: float = Field(15, ge=1, le=200)
+    trailing_distance_pct: float = Field(10, ge=1, le=50)
+    max_hold_minutes: int = Field(10, ge=1, le=60)
+    entry_start: str = "09:35"
+    entry_end: str = "15:00"
+    flatten_time: str = "15:15"
+    cooldown_minutes: int = Field(5, ge=0, le=60)
+    max_entries_per_day: int = Field(5, ge=1, le=50)
+    max_strike_distance_pct: float = Field(0.5, gt=0, le=2)
+    max_spread_absolute: float = Field(0.05, gt=0, le=0.25)
+    max_spread_pct: float = Field(10, gt=0, le=30)
+    estimated_fee_per_side: float = Field(0.03, ge=0, le=5)
+    quote_max_age_seconds: int = Field(10, ge=1, le=60)
+
+    @field_validator("entry_start", "entry_end", "flatten_time")
+    @classmethod
+    def valid_time(cls, value: str) -> str:
+        parsed = datetime.strptime(value, "%H:%M")
+        if parsed.strftime("%H:%M") != value:
+            raise ValueError("Use HH:MM in Eastern time")
+        return value
+
+    @model_validator(mode="after")
+    def valid_window(self) -> Settings:
+        if not "09:30" <= self.entry_start < self.entry_end < self.flatten_time <= "15:15":
+            raise ValueError("Require 09:30 <= entry start < entry end < flatten <= 15:15 ET")
+        return self
+
+
+class Bar(Model):
+    timestamp: datetime
+    open: float = Field(gt=0)
+    high: float = Field(gt=0)
+    low: float = Field(gt=0)
+    close: float = Field(gt=0)
+    volume: float = Field(ge=0)
+    interpolated: bool = False
+
+    @field_validator("timestamp")
+    @classmethod
+    def aware(cls, value: datetime) -> datetime:
+        if value.tzinfo is None or value.second or value.microsecond:
+            raise ValueError("Bar timestamp must be a timezone-aware minute start")
+        return value.astimezone(UTC)
+
+    @model_validator(mode="after")
+    def valid_ohlc(self) -> Bar:
+        if self.low > min(self.open, self.close) or self.high < max(self.open, self.close):
+            raise ValueError("Invalid OHLC range")
+        return self
+
+    @property
+    def available_at(self) -> datetime:
+        return self.timestamp + timedelta(minutes=1)
+
+
+class Contract(Model):
+    symbol: str
+    underlying: str = "SPY"
+    expiration: date
+    strike: float = Field(gt=0)
+    kind: Literal["call", "put"]
+    multiplier: int = 100
+    tick: float = Field(0.01, gt=0)
+    tradable: bool = True
+    known_at: datetime | None = None
+
+    @field_validator("known_at")
+    @classmethod
+    def aware_known_at(cls, value: datetime | None) -> datetime | None:
+        if value is not None and value.tzinfo is None:
+            raise ValueError("Contract known_at must include a timezone")
+        return value.astimezone(UTC) if value else value
+
+
+class Quote(Model):
+    symbol: str
+    timestamp: datetime
+    bid: float = Field(ge=0)
+    ask: float = Field(ge=0)
+    bid_size: int = Field(ge=0)
+    ask_size: int = Field(ge=0)
+    quality: Literal["real", "indicative", "synthetic"] = "real"
+
+    @field_validator("timestamp")
+    @classmethod
+    def aware(cls, value: datetime) -> datetime:
+        if value.tzinfo is None:
+            raise ValueError("Quote timestamp must include a timezone")
+        return value.astimezone(UTC)
+
+    def fresh(self, at: datetime, max_age: int) -> bool:
+        return 0 <= (at - self.timestamp).total_seconds() <= max_age
+
+    @property
+    def valid(self) -> bool:
+        return self.ask >= self.bid > 0 and self.bid_size > 0 and self.ask_size > 0
+
+
+class Bias(Model):
+    direction: Literal["long", "short", "flat"] = "flat"
+    conviction: int = 0
+    trend_level: int = 0
+    momentum_long: int = 0
+    momentum_short: int = 0
+    vwap: float | None = None
+    vwap_slope: float | None = None
+    ema9: float | None = None
+    ema20: float | None = None
+    ema50: float | None = None
+    strength_ratio: float = 0
+    ema_stack: str = "Mixed"
+    vwap_label: str = "Warming up"
+    momentum_label: str = "Weak / Mixed"
+    ready: bool = False
+
+
+class Order(Model):
+    client_id: str
+    symbol: str
+    side: Literal["buy", "sell"]
+    limit_price: float = Field(gt=0)
+    status: str = "intent"
+    broker_id: str | None = None
+    filled_qty: int = 0
+    filled_price: float = 0
+    created_at: datetime
+    updated_at: datetime
+    reason: str = ""
+
+    @property
+    def terminal(self) -> bool:
+        return self.status in {"filled", "canceled", "expired", "rejected"}
+
+
+class Position(Model):
+    contract: Contract
+    entry_price: float
+    entry_time: datetime
+    entry_fee: float
+    settings: Settings
+    config_version: int
+    high_bid: float = 0
+    trailing_active: bool = False
+    last_bid: float | None = None
+    last_quote_at: datetime | None = None
+
+
+class EngineState(Model):
+    mode: Literal["PAPER"] = "PAPER"
+    paused: bool = True
+    pause_reason: str = "Start paused; configure credentials and resume when ready"
+    halted_date: str | None = None
+    session_date: str | None = None
+    realized: float = 0
+    day_start_realized: float = 0
+    entries_today: int = 0
+    last_entry_at: datetime | None = None
+    last_bar: Bar | None = None
+    bias: Bias = Field(default_factory=Bias)
+    previous_qualifying: bool = False
+    previous_direction: str = "flat"
+    position: Position | None = None
+    order: Order | None = None
+    order_contract: Contract | None = None
+    flatten_requested: bool = False
+    settings: Settings = Field(default_factory=Settings)
+    pending_settings: Settings | None = None
+    config_version: int = 1
+    settings_revision: int = 1
+    applied_commands: dict[str, str] = Field(default_factory=dict)
+    provider: str = "unconfigured"
+    feed_quality: str = "unconfigured"
+    connected: bool = False
+    reconciled: bool = False
+    error: str | None = None
+    skip_reason: str = "Waiting for data"
+    heartbeat: datetime | None = None
+    bars: list[Bar] = Field(default_factory=list)
+
+    @property
+    def unrealized(self) -> float:
+        p = self.position
+        return money((p.last_bid - p.entry_price) * 100) if p and p.last_bid is not None else 0
+
+    @property
+    def equity(self) -> float:
+        return money(200 + self.realized + self.unrealized)
+
+    @property
+    def day_pnl(self) -> float:
+        return money(self.realized - self.day_start_realized + self.unrealized)
+
+
+def finite_number(value: object) -> float:
+    number = float(value)  # type: ignore[arg-type]
+    if not math.isfinite(number):
+        raise ValueError("Non-finite market value")
+    return number

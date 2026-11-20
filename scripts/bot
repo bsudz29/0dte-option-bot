@@ -1,0 +1,35 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+case "${1:-help}" in
+  init)
+    umask 077
+    if [ ! -f .env ]; then cp .env.example .env; fi
+    task_env=$(mktemp)
+    awk '!/^BOT_UID=/ && !/^BOT_GID=/' .env > "$task_env"
+    printf '\nBOT_UID=%s\nBOT_GID=%s\n' "$(id -u)" "$(id -g)" >> "$task_env"
+    cat "$task_env" > .env
+    rm "$task_env"
+    chmod 600 .env
+    mkdir -p data/datasets data/secrets data/recordings backups
+    chmod 700 data data/secrets backups
+    echo 'Initialized. Set DASHBOARD_PASSWORD and paper credentials in .env, then run scripts/bot start.'
+    ;;
+  start) docker compose up -d --build api engine ;;
+  stop)
+    echo 'Requesting graceful shutdown. Inspect broker exposure if closing cannot complete.'
+    docker compose stop engine
+    docker compose stop api worker
+    ;;
+  status) docker compose ps ;;
+  logs) docker compose logs --tail=100 -f "${2:-engine}" ;;
+  research) docker compose --profile research up -d worker ;;
+  backup)
+    task_stamp=$(date -u +%Y%m%dT%H%M%SZ)
+    docker compose exec -T api python -m zero_dte.cli backup "/data/backup-$task_stamp.sqlite3"
+    docker compose cp "api:/data/backup-$task_stamp.sqlite3" "backups/$task_stamp.sqlite3"
+    chmod 600 "backups/$task_stamp.sqlite3"
+    docker compose exec -T api rm "/data/backup-$task_stamp.sqlite3"
+    ;;
+  *) echo 'Usage: scripts/bot {init|start|stop|status|logs [service]|research|backup}' ;;
+esac

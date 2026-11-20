@@ -1,0 +1,100 @@
+from datetime import date, timedelta
+
+import pytest
+from pydantic import ValidationError
+
+from zero_dte.models import Bar, Bias, EngineState, Position, Settings
+from zero_dte.rules import choose_contract, entry_block, exit_reason, qualifying, session_times
+
+
+def position(contract, at):
+    return Position(contract=contract, entry_price=.5, entry_time=at, entry_fee=.03,
+                    settings=Settings(), config_version=1)
+
+
+def test_early_close_and_holiday(at):
+    shortened = at.replace(day=27)
+    times = session_times(shortened, Settings())
+    assert times[1].strftime("%H:%M") == "12:00"
+    assert times[2].strftime("%H:%M") == "12:15"
+    assert session_times(at.replace(day=26), Settings()) is None  # Thanksgiving
+    assert session_times(at.replace(day=21), Settings()) is None  # Saturday
+
+
+@pytest.mark.parametrize("preset,conviction,expected", [
+    ("confirmed_breakout", 4, True), ("confirmed_breakout", 3, False),
+    ("probable_breakout", 3, True), ("probable_breakout", 2, False),
+    ("confirmed_transition", 4, True),
+])
+def test_entry_presets(at, preset, conviction, expected):
+    prior = Bar(timestamp=at - timedelta(minutes=2), open=714, high=715, low=713, close=714, volume=100)
+    bar = Bar(timestamp=at - timedelta(minutes=1), open=715, high=717, low=714, close=716, volume=100)
+    assert qualifying(Settings(entry_preset=preset), Bias(direction="long", conviction=conviction,
+                      ready=True), bar, prior) is expected
+
+
+def test_contract_affordability_liquidity_and_budget(at, contract, quote):
+    state = EngineState()
+    def choose(q=quote, c=contract):
+        return choose_contract([c], {q.symbol: q}, direction="long", spot=715, at=at, state=state)
+    assert choose()
+    assert choose(quote.model_copy(update={"ask": .61, "bid": .6})) is None
+    assert choose(quote.model_copy(update={"ask_size": 0})) is None
+    assert choose(quote.model_copy(update={"bid": .4})) is None
+    assert choose(quote.model_copy(update={"timestamp": at - timedelta(seconds=11)})) is None
+    assert choose(c=contract.model_copy(update={"multiplier": 10})) is None
+    assert choose(c=contract.model_copy(update={"known_at": at + timedelta(seconds=1)})) is None
+    assert choose(c=contract.model_copy(update={"expiration": date(2026, 11, 20)})) is None
+    state.realized = -15
+    assert choose() is None  # planned stop exceeds remaining daily loss allowance
+    state.realized = -180
+    state.day_start_realized = -180
+    assert choose() is None  # cash budget, not just max premium
+
+
+def test_trailing_activation_high_water_and_crossing(at, contract, quote):
+    p = position(contract, at)
+    bias = Bias()
+    def check(bid, second):
+        moment = at + timedelta(seconds=second)
+        q = quote.model_copy(update={"timestamp": moment, "bid": bid, "ask": bid + .01})
+        return exit_reason(p, q, moment, bias)
+    assert check(.57, 1) is None
+    assert not p.trailing_active
+    assert check(.58, 2) is None
+    assert p.trailing_active
+    assert check(.65, 3) is None
+    assert p.high_bid == .65
+    assert check(.59, 4) is None
+    assert check(.58, 5) == "Trailing stop"
+
+
+def test_initial_stop_and_time_exit_ignore_stale_prices(at, contract, quote):
+    p = position(contract, at)
+    assert exit_reason(p, quote.model_copy(update={"bid": .42}), at, Bias()) == "Initial stop"
+    p = position(contract, at)
+    assert exit_reason(p, quote, at + timedelta(seconds=11), Bias()) is None
+    assert exit_reason(p, None, at + timedelta(minutes=10), Bias()) == "Maximum holding time"
+    assert exit_reason(p, quote, at, Bias(direction="short")) == "Opposite bias"
+
+
+def test_guardrails_cannot_resume_or_trade_outside_window(at):
+    s = EngineState(paused=False, reconciled=True, connected=True, feed_quality="real")
+    assert entry_block(s, at) is None
+    s.halted_date = at.date().isoformat()
+    assert entry_block(s, at) == "Daily loss halt"
+    s.halted_date = None
+    s.feed_quality = "indicative"
+    assert "Development" in entry_block(s, at)
+    assert entry_block(s, at, allow_indicative=True) is None
+    assert entry_block(s, at.replace(hour=21), allow_indicative=True) == "Outside entry window"
+
+
+def test_settings_validation_and_timezone(at):
+    with pytest.raises(ValidationError):
+        Settings(entry_end="16:00")
+    with pytest.raises(ValidationError):
+        Settings(initial_stop_pct=float("nan"))
+    with pytest.raises(ValidationError):
+        Settings(symbol="QQQ")
+    assert session_times(at, Settings())[0].hour == 9

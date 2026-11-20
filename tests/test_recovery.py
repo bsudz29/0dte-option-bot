@@ -1,0 +1,90 @@
+import asyncio
+import uuid
+from datetime import timedelta
+
+import pytest
+
+from zero_dte.broker import ReplayBroker
+from zero_dte.cli import exclusive_role
+from zero_dte.engine import Engine, run_engine
+from zero_dte.models import Position, Settings, now_utc
+from zero_dte.storage import Store
+
+
+async def test_ack_failure_cannot_apply_configuration_twice(tmp_path, at, monkeypatch):
+    store, broker = Store(tmp_path), ReplayBroker()
+    engine = Engine(store, broker)
+    identifier = str(uuid.uuid4())
+    store.command(identifier, "settings", {"expected_version": 1,
+                                           "settings": Settings(trailing_distance_pct=8).model_dump()})
+    acknowledge = store.acknowledge
+    def interrupted(*args, **kwargs):
+        raise RuntimeError("simulate process death after state commit, before ack")
+    monkeypatch.setattr(store, "acknowledge", interrupted)
+    with pytest.raises(RuntimeError):
+        await engine.commands(at)
+    restored = Engine(store, broker)
+    monkeypatch.setattr(store, "acknowledge", acknowledge)
+    await restored.commands(at)
+    assert restored.state.config_version == 2
+    assert restored.state.settings_revision == 2
+    assert store.recent("commands")[0]["status"] == "applied"
+
+
+async def test_two_pending_settings_edits_use_revision_not_active_version(tmp_path, at, contract):
+    store, broker = Store(tmp_path), ReplayBroker()
+    engine = Engine(store, broker)
+    engine.state.position = Position(contract=contract, entry_price=.5, entry_time=at,
+                                     entry_fee=.03, settings=Settings(), config_version=1)
+    for distance in (7, 6):
+        store.command(str(uuid.uuid4()), "settings", {"expected_version": 1,
+                       "settings": Settings(trailing_distance_pct=distance).model_dump()})
+    await engine.commands(at)
+    assert engine.state.pending_settings.trailing_distance_pct == 7
+    assert engine.state.config_version == 1
+    assert engine.state.settings_revision == 2
+    assert {c["status"] for c in store.recent("commands")} == {"applied", "rejected"}
+
+
+def test_single_writer_lock_refuses_second_engine(tmp_path, monkeypatch):
+    monkeypatch.setenv("DATA_DIR", str(tmp_path))
+    with exclusive_role("engine"):
+        with pytest.raises(RuntimeError, match="Another engine"):
+            with exclusive_role("engine"):
+                pass
+    with exclusive_role("engine"):
+        pass
+
+
+async def test_slow_bar_fetch_does_not_block_closing_or_shutdown(tmp_path, at, contract, quote):
+    store, broker = Store(tmp_path), ReplayBroker()
+    state, _ = store.load()
+    state.position = Position(contract=contract, entry_price=.5,
+                              entry_time=now_utc() - timedelta(minutes=20), entry_fee=.03,
+                              settings=Settings(), config_version=1)
+    broker.held[contract.symbol] = 1
+    store.save(state, {})
+    started, stop = asyncio.Event(), asyncio.Event()
+    class SlowData:
+        name, quality = "test feed", "real"
+        async def bars(self, *_):
+            started.set()
+            await asyncio.Event().wait()
+        async def quotes(self, symbols):
+            return {contract.symbol: quote.model_copy(update={"timestamp": now_utc()})}
+        async def contracts(self, *_):
+            return [contract]
+    class ClosingBroker(ReplayBroker):
+        pass
+    original_submit = broker.submit
+    async def submit(order):
+        await original_submit(order)
+        broker.fill(order.client_id, order.limit_price, now_utc())
+        return await broker.lookup(order.client_id)
+    broker.submit = submit
+    task = asyncio.create_task(run_engine(store, broker, SlowData(), stop))
+    await asyncio.wait_for(started.wait(), 2)
+    stop.set()
+    engine = await asyncio.wait_for(task, 3)
+    assert engine.state.position is None
+    assert any(o.side == "sell" for o in broker.orders.values())

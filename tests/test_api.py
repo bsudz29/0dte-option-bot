@@ -1,0 +1,85 @@
+import uuid
+
+import pytest
+from fastapi.testclient import TestClient
+
+from zero_dte.api import create_app
+from zero_dte.models import Settings
+
+PASSWORD = "test-password-with-24-chars"
+
+
+@pytest.fixture
+def client(tmp_path, monkeypatch):
+    monkeypatch.setenv("PI_LOW_MEMORY", "false")
+    return TestClient(create_app(tmp_path, password=PASSWORD))
+
+
+def login(client):
+    response = client.post("/api/login", json={"password": PASSWORD})
+    assert response.status_code == 200
+    assert "HttpOnly" in response.headers["set-cookie"]
+    assert "SameSite=strict" in response.headers["set-cookie"]
+    return {"X-CSRF-Token": response.json()["csrf"]}
+
+
+def test_authentication_session_cookie_and_logout(client):
+    assert client.get("/api/status").status_code == 401
+    assert client.post("/api/login", json={"password": "incorrect"}).status_code == 401
+    headers = login(client)
+    assert client.cookies.get("zdt_session")
+    assert client.get("/api/session").json()["csrf"] == headers["X-CSRF-Token"]
+    response = client.get("/api/status")
+    assert response.status_code == 200
+    assert response.json()["equity"] == 200
+    assert response.json()["engine_stale"]
+    assert "frame-ancestors 'none'" in response.headers["Content-Security-Policy"]
+    assert client.post("/api/logout", headers=headers).status_code == 200
+    assert client.get("/api/status").status_code == 401
+
+
+def test_csrf_origin_and_body_validation(client):
+    headers = login(client)
+    command = {"id": str(uuid.uuid4()), "kind": "pause"}
+    assert client.post("/api/commands", json=command).status_code == 403
+    assert client.post("/api/commands", json=command, headers={**headers, "Origin": "https://evil.example"}).status_code == 403
+    assert client.post("/api/commands", json=command, headers=headers).status_code == 202
+    invalid = {"id": str(uuid.uuid4()), "expected_version": 1,
+               "settings": {**Settings().model_dump(), "max_premium": 10000}}
+    assert client.put("/api/settings", json=invalid, headers=headers).status_code == 422
+    invalid["settings"]["max_premium"] = 60
+    assert client.put("/api/settings", json=invalid, headers=headers).status_code == 202
+    assert client.post("/api/commands", content="x" * 17000, headers=headers).status_code == 413
+
+
+def test_command_ack_is_not_broker_execution(client):
+    headers = login(client)
+    body = {"id": str(uuid.uuid4()), "kind": "flatten"}
+    response = client.post("/api/commands", json=body, headers=headers)
+    assert response.status_code == 202
+    assert response.json()["status"] == "queued"
+    assert not client.get("/api/status").json()["flatten_requested"]
+
+
+def test_login_rate_limit_and_minimum_password(tmp_path, client):
+    for _ in range(10):
+        assert client.post("/api/login", json={"password": "wrong"}).status_code == 401
+    assert client.post("/api/login", json={"password": PASSWORD}).status_code == 429
+    with pytest.raises(RuntimeError, match="16 characters"):
+        create_app(tmp_path, password="weak")
+
+
+def test_backtests_reject_traversal_and_bound_queue(client, tmp_path):
+    headers = login(client)
+    body = {"dataset": "../secret.jsonl", "settings": Settings().model_dump()}
+    assert client.post("/api/backtests", json=body, headers=headers).status_code == 409
+    folder = tmp_path / "datasets"
+    folder.mkdir(exist_ok=True)
+    (folder / "history.jsonl").write_text("{}\n")
+    body["dataset"] = "history.jsonl"
+    queued = client.post("/api/backtests", json=body, headers=headers)
+    assert queued.status_code == 202
+    assert client.post("/api/backtests", json=body, headers=headers).status_code == 409
+    identifier = queued.json()["id"]
+    assert client.post(f"/api/backtests/{identifier}/cancel", headers=headers).status_code == 200
+    assert client.post("/api/backtests", json=body, headers=headers).status_code == 202

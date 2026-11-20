@@ -1,0 +1,71 @@
+import { test, expect, Page } from '@playwright/test';
+
+async function signIn(page: Page) {
+  await page.goto('/');
+  await page.getByLabel('Dashboard password').fill('browser-test-password');
+  await page.getByRole('button', {name: 'Open trading desk'}).click();
+  await expect(page.getByRole('heading', {name: 'Trading overview'})).toBeVisible();
+  await expect(page.getByText('Desk connected')).toBeVisible();
+}
+
+test('sign in, navigation, saved settings, acknowledgments, and sign out', async ({page}) => {
+  const errors: string[] = []; page.on('pageerror', e => errors.push(e.message));
+  await signIn(page);
+  await page.getByRole('button', {name: 'Strategy', exact: true}).click();
+  await page.getByRole('radio', {name: 'Probable + breakout'}).check();
+  await page.getByLabel('Distance below highest bid').fill('8');
+  await page.getByRole('button', {name: 'Save settings'}).click();
+  await expect(page.getByRole('status')).toContainText('Engine acknowledged', {timeout: 10000});
+  await page.reload();
+  await page.getByRole('button', {name: 'Strategy', exact: true}).click();
+  await expect(page.getByRole('radio', {name: 'Probable + breakout'})).toBeChecked();
+  await expect(page.getByLabel('Distance below highest bid')).toHaveValue('8');
+  await page.getByRole('button', {name: 'Activity', exact: true}).click();
+  await expect(page.getByRole('heading', {name: 'Command acknowledgments'})).toBeVisible();
+  await page.getByRole('button', {name: 'Sign out'}).click();
+  await expect(page.getByLabel('Dashboard password')).toBeVisible();
+  expect(errors).toEqual([]);
+});
+
+test('open position retains exit settings across edits and browser reload', async ({page}) => {
+  await signIn(page);
+  await page.request.post('/__test/position');
+  await expect(page.getByText('1 contract', {exact: true})).toBeVisible({timeout: 10000});
+  await page.getByRole('button', {name: 'Strategy', exact: true}).click();
+  const original = await page.getByLabel('Distance below highest bid').inputValue();
+  await page.getByLabel('Distance below highest bid').fill(original === '7' ? '6' : '7');
+  await page.getByRole('button', {name: 'Save settings'}).click();
+  await expect(page.getByRole('status')).toContainText('next position', {timeout: 10000});
+  await expect(page.getByText('Open trade settings stay locked')).toBeVisible();
+  await page.reload();
+  await expect(page.getByText('1 contract', {exact: true})).toBeVisible();
+  await page.request.post('/__test/close');
+});
+
+test('backtests queue in the separate worker and expose pending state', async ({page}) => {
+  await signIn(page);
+  await page.getByRole('button', {name: 'Backtests', exact: true}).click();
+  await expect(page.getByRole('combobox', {name: 'Dataset', exact: true})).toHaveValue('signal-fixture.jsonl');
+  await page.getByRole('button', {name: 'Run backtest'}).click();
+  await expect(page.getByText('Waiting for the separate backtest worker.')).toBeVisible({timeout: 10000});
+  await expect(page.getByRole('button', {name: 'Run backtest'})).toBeDisabled();
+  await page.getByRole('button', {name: 'Cancel queued job'}).click();
+  await expect(page.getByRole('button', {name: 'Run backtest'})).toBeEnabled({timeout: 10000});
+});
+
+test('responsive desk has no horizontal overflow and controls remain reachable', async ({page}) => {
+  await signIn(page);
+  for (const width of [1440, 1024, 768, 390, 320]) {
+    await page.setViewportSize({width, height: 1000});
+    await expect(page.getByRole('button', {name: 'Flatten & pause'})).toBeVisible();
+    expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
+    await page.getByRole('button', {name: 'Strategy', exact: true}).click();
+    expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
+    await page.getByRole('button', {name: 'Overview', exact: true}).click();
+  }
+  await page.setViewportSize({width: 1440, height: 1100});
+  await page.screenshot({path: '../artifacts/dashboard-desktop.png', fullPage: true});
+  await page.setViewportSize({width: 390, height: 844});
+  await page.evaluate(() => new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
+  await page.screenshot({path: '../artifacts/dashboard-mobile.png'});
+});

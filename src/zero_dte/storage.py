@@ -1,0 +1,175 @@
+from __future__ import annotations
+
+import gzip
+import json
+import os
+import sqlite3
+import uuid
+from contextlib import contextmanager
+from datetime import timedelta
+from pathlib import Path
+
+from .models import EngineState, now_utc
+
+
+def json_text(value: object) -> str:
+    return json.dumps(value, separators=(",", ":"), allow_nan=False)
+
+
+class Store:
+    """Short WAL transactions. Engine is the only writer of trading state."""
+
+    def __init__(self, directory: str | Path):
+        self.directory = Path(directory)
+        self.directory.mkdir(parents=True, exist_ok=True)
+        self.path = self.directory / "bot.sqlite3"
+        with self.connection() as db:
+            db.executescript("""
+                PRAGMA journal_mode=WAL;
+                CREATE TABLE IF NOT EXISTS state (
+                    id INTEGER PRIMARY KEY CHECK(id=1), payload TEXT NOT NULL,
+                    indicator TEXT NOT NULL, updated_at TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS commands (
+                    id TEXT PRIMARY KEY, kind TEXT NOT NULL, payload TEXT NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'queued', result TEXT,
+                    created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS events (
+                    id INTEGER PRIMARY KEY, kind TEXT NOT NULL, payload TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS trades (
+                    id TEXT PRIMARY KEY, payload TEXT NOT NULL, created_at TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS jobs (
+                    id TEXT PRIMARY KEY, dataset TEXT NOT NULL, settings TEXT NOT NULL,
+                    status TEXT NOT NULL, result TEXT, created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS sessions (
+                    token_hash TEXT PRIMARY KEY, csrf TEXT NOT NULL, expires_at TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS events_created ON events(created_at);
+            """)
+
+    @contextmanager
+    def connection(self):
+        db = sqlite3.connect(self.path, timeout=5)
+        try:
+            db.row_factory = sqlite3.Row
+            db.execute("PRAGMA busy_timeout=5000")
+            with db:
+                yield db
+        finally:
+            db.close()
+
+    def load(self) -> tuple[EngineState, dict]:
+        with self.connection() as db:
+            row = db.execute("SELECT payload, indicator FROM state WHERE id=1").fetchone()
+        if row is None:
+            return EngineState(), {}
+        return EngineState.model_validate_json(row["payload"]), json.loads(row["indicator"])
+
+    def save(self, state: EngineState, indicator: dict, *, trade: dict | None = None):
+        stamp = now_utc().isoformat()
+        with self.connection() as db:
+            db.execute(
+                "INSERT INTO state VALUES(1,?,?,?) ON CONFLICT(id) DO UPDATE SET "
+                "payload=excluded.payload,indicator=excluded.indicator,updated_at=excluded.updated_at",
+                (state.model_dump_json(), json_text(indicator), stamp),
+            )
+            if trade:
+                db.execute("INSERT OR IGNORE INTO trades VALUES(?,?,?)",
+                           (trade["id"], json_text(trade), stamp))
+
+    def event(self, kind: str, payload: dict):
+        with self.connection() as db:
+            db.execute("INSERT INTO events(kind,payload,created_at) VALUES(?,?,?)",
+                       (kind, json_text(payload), now_utc().isoformat()))
+            db.execute("DELETE FROM events WHERE id < (SELECT max(id)-5000 FROM events)")
+
+    def command(self, identifier: str, kind: str, payload: dict) -> dict:
+        stamp = now_utc().isoformat()
+        with self.connection() as db:
+            if db.execute("SELECT count(*) FROM commands WHERE status='queued'").fetchone()[0] >= 50:
+                raise ValueError("Command queue full; check engine health")
+            db.execute("INSERT OR IGNORE INTO commands VALUES(?,?,?,'queued',NULL,?,?)",
+                       (identifier, kind, json_text(payload), stamp, stamp))
+            row = db.execute("SELECT * FROM commands WHERE id=?", (identifier,)).fetchone()
+            if row["kind"] != kind or row["payload"] != json_text(payload):
+                raise ValueError("Command identifier already belongs to a different request")
+        return dict(row)
+
+    def queued(self) -> list[dict]:
+        with self.connection() as db:
+            return [dict(r) for r in db.execute(
+                "SELECT * FROM commands WHERE status='queued' ORDER BY created_at LIMIT 20"
+            )]
+
+    def acknowledge(self, identifier: str, result: str, *, rejected: bool = False):
+        with self.connection() as db:
+            db.execute("UPDATE commands SET status=?,result=?,updated_at=? WHERE id=?",
+                       ("rejected" if rejected else "applied", result,
+                        now_utc().isoformat(), identifier))
+
+    def recent(self, table: str, limit: int = 100) -> list[dict]:
+        if table not in {"commands", "events", "trades", "jobs"}:
+            raise ValueError("Invalid table")
+        with self.connection() as db:
+            rows = db.execute(f"SELECT * FROM {table} ORDER BY created_at DESC LIMIT ?",
+                              (min(limit, 200),)).fetchall()
+        result = []
+        for row in rows:
+            item = dict(row)
+            for field in ("payload", "settings", "result"):
+                if item.get(field):
+                    try:
+                        item[field] = json.loads(item[field])
+                    except json.JSONDecodeError:
+                        pass
+            result.append(item)
+        return result
+
+    def enqueue_job(self, dataset: str, settings: dict) -> str:
+        identifier, stamp = str(uuid.uuid4()), now_utc().isoformat()
+        with self.connection() as db:
+            db.execute("BEGIN IMMEDIATE")
+            if db.execute("SELECT count(*) FROM jobs WHERE status IN ('queued','running')").fetchone()[0]:
+                raise ValueError("A backtest is already queued or running")
+            db.execute("INSERT INTO jobs VALUES(?,?,?,'queued',NULL,?,?)",
+                       (identifier, dataset, json_text(settings), stamp, stamp))
+        return identifier
+
+    def active_jobs(self) -> bool:
+        with self.connection() as db:
+            return bool(db.execute(
+                "SELECT count(*) FROM jobs WHERE status IN ('queued','running')"
+            ).fetchone()[0])
+
+    def record(self, kind: str, payload: dict):
+        folder = self.directory / "recordings"
+        folder.mkdir(exist_ok=True)
+        with gzip.open(folder / f"{now_utc().date().isoformat()}.jsonl.gz", "at") as stream:
+            stream.write(json_text({"kind": kind, "recorded_at": now_utc().isoformat(),
+                                    "payload": payload}) + "\n")
+
+    def prune(self, retention_days: int = 14, max_bytes: int = 256 * 1024 * 1024):
+        files = sorted((self.directory / "recordings").glob("*.jsonl.gz"))
+        total = sum(p.stat().st_size for p in files)
+        cutoff = (now_utc() - timedelta(days=retention_days)).timestamp()
+        for path in files:
+            size = path.stat().st_size
+            if path.stat().st_mtime < cutoff or total > max_bytes:
+                path.unlink()
+                total -= size
+
+    def backup(self, destination: Path):
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        target = sqlite3.connect(destination)
+        try:
+            with target, self.connection() as source:
+                source.backup(target)
+        finally:
+            target.close()
+        os.chmod(destination, 0o600)

@@ -1,0 +1,261 @@
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import hmac
+import json
+import os
+import secrets
+import time
+import uuid
+from collections import OrderedDict
+from datetime import timedelta
+from pathlib import Path
+from urllib.parse import urlsplit
+
+from fastapi import Depends, FastAPI, HTTPException, Request, Response
+from fastapi.responses import FileResponse, StreamingResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import Field
+
+from .backtest import dataset_path
+from .models import Model, Settings, now_utc
+from .rules import ET, session_close
+from .storage import Store
+
+
+class Login(Model):
+    password: str = Field(max_length=256)
+
+
+class CommandRequest(Model):
+    id: uuid.UUID
+    kind: str
+
+
+class SettingsRequest(Model):
+    id: uuid.UUID
+    expected_version: int = Field(ge=1)
+    settings: Settings
+
+
+class BacktestRequest(Model):
+    dataset: str = Field(max_length=200)
+    settings: Settings
+
+
+def can_backtest(store: Store, low_memory: bool) -> tuple[bool, str]:
+    if not low_memory:
+        return True, "Separate backtest worker"
+    state, _ = store.load()
+    if not state.paused or state.position or state.order:
+        return False, "On the Pi, pause trading and confirm flat before backtesting"
+    local = now_utc().astimezone(ET)
+    close = session_close(local.date())
+    if close and local.replace(hour=9, minute=30, second=0, microsecond=0) <= local < close:
+        return False, "On the 1 GB Pi, backtests run outside regular market hours"
+    return True, "Pi off-hours backtesting available"
+
+
+def create_app(directory: str | Path | None = None, *, password: str | None = None,
+               frontend: Path | None = None) -> FastAPI:
+    directory = Path(directory or os.getenv("DATA_DIR", "data"))
+    store = Store(directory)
+    password = password if password is not None else os.getenv("DASHBOARD_PASSWORD", "")
+    if len(password) < 16:
+        raise RuntimeError("Set DASHBOARD_PASSWORD to a unique password of at least 16 characters")
+    expected_password = hashlib.sha256(password.encode()).digest()
+    app = FastAPI(title="SPY Paper Bot", docs_url=None, redoc_url=None, openapi_url=None)
+    app.state.store = store
+    attempts: OrderedDict[str, list[float]] = OrderedDict()
+    sse_clients = 0
+    secure = os.getenv("COOKIE_SECURE", "false").lower() == "true"
+    low_memory = os.getenv("PI_LOW_MEMORY", "true").lower() == "true"
+
+    @app.middleware("http")
+    async def security(request: Request, call_next):
+        try:
+            length = int(request.headers.get("content-length", "0"))
+        except ValueError:
+            return Response(status_code=400)
+        if length > 16384:
+            return Response("Request too large", status_code=413)
+        if request.method not in {"GET", "HEAD"}:
+            origin = request.headers.get("origin")
+            if origin and urlsplit(origin).netloc != request.headers.get("host"):
+                return Response("Cross-origin request denied", status_code=403)
+        response = await call_next(request)
+        response.headers["X-Content-Type-Options"] = "nosniff"
+        response.headers["Referrer-Policy"] = "same-origin"
+        response.headers["X-Frame-Options"] = "DENY"
+        response.headers["Content-Security-Policy"] = (
+            "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
+            "img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'"
+        )
+        if request.url.path.startswith("/api/"):
+            response.headers["Cache-Control"] = "no-store"
+        return response
+
+    def authenticate(request: Request) -> dict:
+        token = request.cookies.get("zdt_session", "")
+        digest = hashlib.sha256(token.encode()).hexdigest()
+        with store.connection() as db:
+            row = db.execute("SELECT * FROM sessions WHERE token_hash=? AND expires_at>?",
+                             (digest, now_utc().isoformat())).fetchone()
+        if row is None:
+            raise HTTPException(401, "Sign in to view the bot")
+        if request.method not in {"GET", "HEAD"} and not hmac.compare_digest(
+            row["csrf"], request.headers.get("x-csrf-token", "")
+        ):
+            raise HTTPException(403, "Invalid request token; reload and try again")
+        return dict(row)
+
+    @app.get("/healthz")
+    def health():
+        return {"api": "ok", "mode": "PAPER"}
+
+    @app.post("/api/login")
+    def login(body: Login, request: Request, response: Response):
+        address = request.client.host if request.client else "unknown"
+        now = time.monotonic()
+        recent = [t for t in attempts.get(address, []) if now - t < 300]
+        attempts[address] = recent
+        attempts.move_to_end(address)
+        if len(attempts) > 1024:
+            attempts.popitem(last=False)
+        if len(recent) >= 10:
+            raise HTTPException(429, "Too many attempts; try again in five minutes")
+        if not hmac.compare_digest(hashlib.sha256(body.password.encode()).digest(), expected_password):
+            attempts[address].append(now)
+            raise HTTPException(401, "Incorrect password")
+        attempts.pop(address, None)
+        token, csrf = secrets.token_urlsafe(32), secrets.token_urlsafe(32)
+        with store.connection() as db:
+            db.execute("DELETE FROM sessions WHERE expires_at<?", (now_utc().isoformat(),))
+            if db.execute("SELECT count(*) FROM sessions").fetchone()[0] >= 100:
+                raise HTTPException(429, "Session limit reached")
+            db.execute("INSERT INTO sessions VALUES(?,?,?)", (
+                hashlib.sha256(token.encode()).hexdigest(), csrf,
+                (now_utc() + timedelta(hours=12)).isoformat(),
+            ))
+        response.set_cookie("zdt_session", token, max_age=43200, httponly=True,
+                            secure=secure, samesite="strict")
+        return {"csrf": csrf}
+
+    @app.get("/api/session")
+    def session(auth=Depends(authenticate)):
+        return {"csrf": auth["csrf"]}
+
+    @app.post("/api/logout")
+    def logout(response: Response, auth=Depends(authenticate)):
+        with store.connection() as db:
+            db.execute("DELETE FROM sessions WHERE token_hash=?", (auth["token_hash"],))
+        response.delete_cookie("zdt_session")
+        return {"ok": True}
+
+    def snapshot():
+        state, _ = store.load()
+        stale = state.heartbeat is None or (now_utc() - state.heartbeat).total_seconds() > 10
+        allowed, reason = can_backtest(store, low_memory)
+        quote_age = (now_utc() - state.position.last_quote_at).total_seconds() if (
+            state.position and state.position.last_quote_at
+        ) else None
+        return {**state.model_dump(mode="json"), "equity": state.equity, "day_pnl": state.day_pnl,
+                "unrealized": state.unrealized, "engine_stale": stale,
+                "server_time": now_utc().isoformat(), "backtest_allowed": allowed,
+                "backtest_reason": reason, "position_quote_age_seconds": quote_age,
+                "position_quote_stale": bool(state.position and (quote_age is None or quote_age >
+                    state.position.settings.quote_max_age_seconds)),
+                "commands": store.recent("commands", 12),
+                "trades": store.recent("trades", 100), "jobs": store.recent("jobs", 10)}
+
+    @app.get("/api/status", dependencies=[Depends(authenticate)])
+    def status():
+        return snapshot()
+
+    @app.get("/api/events")
+    async def events(request: Request, auth=Depends(authenticate)):
+        nonlocal sse_clients
+        if sse_clients >= 8:
+            raise HTTPException(429, "Too many dashboard connections")
+
+        async def stream():
+            nonlocal sse_clients
+            sse_clients += 1
+            try:
+                while not await request.is_disconnected():
+                    try:
+                        await asyncio.to_thread(authenticate, request)
+                    except HTTPException:
+                        yield "event: expired\ndata: {}\n\n"
+                        break
+                    payload = await asyncio.to_thread(snapshot)
+                    yield "data: " + json.dumps(payload, allow_nan=False) + "\n\n"
+                    await asyncio.sleep(2)
+            finally:
+                sse_clients -= 1
+
+        return StreamingResponse(stream(), media_type="text/event-stream",
+                                 headers={"X-Accel-Buffering": "no"})
+
+    @app.post("/api/commands", status_code=202, dependencies=[Depends(authenticate)])
+    def command(body: CommandRequest):
+        if body.kind not in {"pause", "resume", "flatten"}:
+            raise HTTPException(422, "Unknown command")
+        try:
+            return store.command(str(body.id), body.kind, {})
+        except ValueError as error:
+            raise HTTPException(409, str(error)) from error
+
+    @app.put("/api/settings", status_code=202, dependencies=[Depends(authenticate)])
+    def settings(body: SettingsRequest):
+        try:
+            return store.command(str(body.id), "settings", {
+                "expected_version": body.expected_version, "settings": body.settings.model_dump(),
+            })
+        except ValueError as error:
+            raise HTTPException(409, str(error)) from error
+
+    @app.get("/api/datasets", dependencies=[Depends(authenticate)])
+    def datasets():
+        root = directory / "datasets"
+        root.mkdir(exist_ok=True)
+        return {"datasets": sorted(p.name for p in root.iterdir()
+                                   if p.is_file() and p.name.endswith((".jsonl", ".jsonl.gz")))}
+
+    @app.post("/api/backtests", status_code=202, dependencies=[Depends(authenticate)])
+    def backtest(body: BacktestRequest):
+        allowed, reason = can_backtest(store, low_memory)
+        if not allowed:
+            raise HTTPException(409, reason)
+        try:
+            dataset_path(directory, body.dataset)
+            return {"id": store.enqueue_job(body.dataset, body.settings.model_dump())}
+        except ValueError as error:
+            raise HTTPException(409, str(error)) from error
+
+    @app.post("/api/backtests/{identifier}/cancel", dependencies=[Depends(authenticate)])
+    def cancel_backtest(identifier: uuid.UUID):
+        with store.connection() as db:
+            updated = db.execute("UPDATE jobs SET status='canceled',updated_at=? "
+                                 "WHERE id=? AND status='queued'",
+                                 (now_utc().isoformat(), str(identifier))).rowcount
+        if not updated:
+            raise HTTPException(409, "Only queued backtests can be canceled")
+        return {"status": "canceled"}
+
+    @app.get("/api/activity", dependencies=[Depends(authenticate)])
+    def activity():
+        return store.recent("events")
+
+    dist = frontend or Path(os.getenv("FRONTEND_DIR", "frontend/dist"))
+    if (dist / "assets").is_dir():
+        app.mount("/assets", StaticFiles(directory=dist / "assets"), name="assets")
+
+    @app.get("/")
+    def index():
+        if not (dist / "index.html").is_file():
+            raise HTTPException(503, "Build the dashboard with pnpm --dir frontend build")
+        return FileResponse(dist / "index.html", headers={"Cache-Control": "no-cache"})
+
+    return app
