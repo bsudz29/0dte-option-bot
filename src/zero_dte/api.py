@@ -19,7 +19,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import Field
 
 from .backtest import dataset_path
-from .models import Model, Settings, now_utc
+from .models import MarketState, Model, Settings, now_utc
 from .rules import ET, entry_alignment, session_close
 from .storage import Store
 
@@ -65,7 +65,7 @@ def create_app(directory: str | Path | None = None, *, password: str | None = No
     if len(password) < 16:
         raise RuntimeError("Set DASHBOARD_PASSWORD to a unique password of at least 16 characters")
     expected_password = hashlib.sha256(password.encode()).digest()
-    app = FastAPI(title="SPY Paper Bot", docs_url=None, redoc_url=None, openapi_url=None)
+    app = FastAPI(title="Intraday Paper Bot", docs_url=None, redoc_url=None, openapi_url=None)
     app.state.store = store
     attempts: OrderedDict[str, list[float]] = OrderedDict()
     sse_clients = 0
@@ -160,18 +160,33 @@ def create_app(directory: str | Path | None = None, *, password: str | None = No
         quote_age = (now_utc() - state.position.last_quote_at).total_seconds() if (
             state.position and state.position.last_quote_at
         ) else None
-        bar_age = max(0, (now_utc() - state.last_bar.available_at).total_seconds()) if state.last_bar else None
-        live_age = (now_utc()-state.live_quote.timestamp).total_seconds() if state.live_quote else None
-        live_fresh = live_age is not None and 0 <= live_age <= 15
-        forming = state.forming_candle
-        if (not live_fresh or forming is None or forming.timestamp != now_utc().replace(second=0, microsecond=0)
-            or (state.last_bar and forming.timestamp <= state.last_bar.timestamp)):
-            forming = None
-        return {**state.model_dump(mode="json"), "equity": state.equity, "day_pnl": state.day_pnl,
+        def market_snapshot(symbol, market):
+            bar_age = max(0, (now_utc() - market.last_bar.available_at).total_seconds()) if market.last_bar else None
+            live_age = (now_utc()-market.live_quote.timestamp).total_seconds() if market.live_quote else None
+            live_fresh = live_age is not None and 0 <= live_age <= 15
+            forming = market.forming_candle
+            if (not live_fresh or forming is None
+                or forming.timestamp != now_utc().replace(second=0, microsecond=0)
+                or (market.last_bar and forming.timestamp <= market.last_bar.timestamp)):
+                forming = None
+            return {
+                "symbol": symbol,
+                **{name: getattr(market, name) for name in ("market_connected", "market_error", "skip_reason")},
+                "bars": [bar.model_dump(mode="json") for bar in market.bars],
+                "last_bar": market.last_bar.model_dump(mode="json") if market.last_bar else None,
+                "bias": market.bias.model_dump(mode="json"),
+                "live_quote": market.live_quote.model_dump(mode="json") if market.live_quote else None,
+                "live_quote_error": market.live_quote_error,
                 "live_quote_fresh": live_fresh, "live_quote_age_seconds": live_age,
                 "forming_candle": forming.model_dump(mode="json") if forming else None,
-                "entry_alignment": entry_alignment(state.bias, state.last_bar).model_dump(mode="json"),
+                "entry_alignment": entry_alignment(market.bias, market.last_bar).model_dump(mode="json"),
                 "market_bar_age_seconds": bar_age, "market_bar_stale": bar_age is None or bar_age > 90,
+            }
+        markets = {symbol: market_snapshot(symbol, state if symbol == state.settings.symbol
+                                          else state.markets.get(symbol, MarketState()))
+                   for symbol in state.settings.enabled_symbols}
+        return {**state.model_dump(mode="json"), **markets[state.settings.symbol], "markets": markets,
+                "equity": state.equity, "day_pnl": state.day_pnl,
                 "unrealized": state.unrealized, "engine_stale": stale,
                 "server_time": now_utc().isoformat(), "backtest_allowed": allowed,
                 "backtest_reason": reason, "position_quote_age_seconds": quote_age,

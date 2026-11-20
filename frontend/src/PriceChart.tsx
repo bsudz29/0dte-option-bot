@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import type { Bar, FormingCandle, Snapshot } from './types';
+import type { Bar, FormingCandle, Snapshot, Symbol } from './types';
 import './chart.css';
 
 type Candle = Bar | FormingCandle;
@@ -114,7 +114,7 @@ function drawChart(canvas: HTMLCanvasElement, candles: Candle[], selected: numbe
   ctx.fillText(price.format(latest.close), right + 7, latestY + .5, rightGutter - 13);
 }
 
-function Candles({bars, forming}: {bars: Bar[]; forming: FormingCandle | null}) {
+function Candles({bars, forming, symbol}: {bars: Bar[]; forming: FormingCandle | null; symbol: Symbol}) {
   const ref = useRef<HTMLCanvasElement>(null);
   const [inspected, setInspected] = useState<string | null>(null);
   const candles = useMemo(() =>
@@ -142,7 +142,7 @@ function Candles({bars, forming}: {bars: Bar[]; forming: FormingCandle | null}) 
     </div>}
     <div className="candle-stage">
       <canvas ref={ref} role="img" tabIndex={selected ? 0 : undefined}
-        aria-label={selected ? `SPY one-minute candlestick chart, ${dateTime.format(new Date(selected.timestamp))} Eastern, open ${price.format(selected.open)}, high ${price.format(selected.high)}, low ${price.format(selected.low)}, close ${price.format(selected.close)}. Use left and right arrows to inspect bars.` : 'SPY chart awaiting market data'}
+        aria-label={selected ? `${symbol} one-minute candlestick chart, ${dateTime.format(new Date(selected.timestamp))} Eastern, open ${price.format(selected.open)}, high ${price.format(selected.high)}, low ${price.format(selected.low)}, close ${price.format(selected.close)}. Use left and right arrows to inspect bars.` : `${symbol} chart awaiting market data`}
         onKeyDown={event => {
           if (event.key === 'Escape') { setInspected(null); return; }
           if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') return;
@@ -158,7 +158,7 @@ function Candles({bars, forming}: {bars: Bar[]; forming: FormingCandle | null}) 
           setInspected(relative >= 0 && relative < 1 ? candles[Math.floor(relative * candles.length)]?.timestamp ?? null : null);
         }}
         onPointerLeave={() => setInspected(null)}/>
-      {!selected && <div className="candle-empty">Waiting for SPY market data</div>}
+      {!selected && <div className="candle-empty">Waiting for {symbol} market data</div>}
     </div>
   </div>;
 }
@@ -169,12 +169,12 @@ export function MarketChart({data}: {data: Snapshot}) {
   const closed = data.last_bar && new Date(Date.parse(data.last_bar.timestamp) + 60_000);
   return <section className="panel chart-panel" aria-labelledby="chart-title">
     <header className="tape-header">
-      <div><div className="tape-instrument"><h2 id="chart-title">{data.settings.symbol}</h2><span>S&amp;P 500 ETF</span></div>
+      <div><div className="tape-instrument"><h2 id="chart-title">{data.settings.symbol}</h2><span>{{SPY: 'S&P 500 ETF', QQQ: 'Nasdaq-100 ETF', IWM: 'Russell 2000 ETF'}[data.settings.symbol]}</span></div>
         <div className="tape-session">1 min · {data.settings.extended_hours ? 'Extended' : 'Regular'} hours</div></div>
       <div className="price">{latest == null ? '—' : '$' + price.format(latest)}<span>
         {live ? `Trade ${tradeTime.format(new Date(live.timestamp))} ET` : 'Last completed candle'}</span></div>
     </header>
-    <Candles bars={data.bars} forming={data.forming_candle}/>
+    <Candles symbol={data.settings.symbol} bars={data.bars} forming={data.forming_candle}/>
     <div className="chart-sampling-note">{data.forming_candle ? 'Sampled trades form the current candle.' : 'Awaiting the next live trade.'} Signals use completed candles.</div>
     <div className="tape-footer"><span>{data.provider}</span><span>Bar close {closed ? tradeTime.format(closed) + ' ET' : '—'}</span></div>
   </section>;

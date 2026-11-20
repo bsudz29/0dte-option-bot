@@ -1,5 +1,7 @@
+export type Symbol = 'SPY' | 'QQQ' | 'IWM';
 export type Settings = {
-  symbol: 'SPY';
+  symbol: Symbol;
+  enabled_symbols: Symbol[];
   entry_preset: 'confirmed_breakout' | 'confirmed_transition' | 'probable_breakout';
   extended_hours: boolean;
   require_alignment: boolean;
@@ -22,8 +24,8 @@ export type Settings = {
   estimated_fee_per_side: number;
   quote_max_age_seconds: number;
 };
-export type Bar = {timestamp: string; open: number; high: number; low: number; close: number; volume: number};
-export type SpotQuote = {price: number; timestamp: string; source: string; quality: string};
+export type Bar = {symbol: Symbol; timestamp: string; open: number; high: number; low: number; close: number; volume: number};
+export type SpotQuote = {symbol: Symbol; price: number; timestamp: string; source: string; quality: string};
 export type FormingCandle = {timestamp: string; open: number; high: number; low: number;
   close: number; updated_at: string; observations: number; origin: 'sampled_trades'};
 export type Bias = {
@@ -50,6 +52,7 @@ export type Report = {
 export type Job = {id: string; dataset: string; status: string; result: Report | {error: string} | null;
   created_at: string};
 export type Snapshot = {
+  markets: Record<Symbol, MarketSnapshot>;
   mode: 'PAPER'; paused: boolean; pause_reason: string; halted_date: string | null;
   equity: number; realized: number; day_pnl: number; unrealized: number; entries_today: number;
   settings: Settings; pending_settings: Settings | null; config_version: number;
@@ -62,8 +65,15 @@ export type Snapshot = {
   last_bar: Bar | null; bars: Bar[]; bias: Bias; commands: Command[];
   entry_alignment: EntryAlignment; market_bar_age_seconds: number | null; market_bar_stale: boolean;
   trades: {payload: Trade}[]; jobs: Job[]; backtest_allowed: boolean; backtest_reason: string;
-  position: null | {contract: {symbol: string; kind: string; strike: number; expiration: string};
+  position: null | {contract: {symbol: string; underlying: Symbol; kind: string; strike: number; expiration: string};
     entry_price: number; entry_time: string; trailing_active: boolean; high_bid: number;
     last_bid: number | null; settings: Settings; config_version: number};
   order: null | {symbol: string; side: string; status: string; limit_price: number};
 };
+
+export type MarketSnapshot = Pick<Snapshot,
+  'last_bar' | 'bars' | 'bias' | 'live_quote' | 'forming_candle' | 'live_quote_error' |
+  'live_quote_fresh' | 'live_quote_age_seconds' | 'entry_alignment' |
+  'market_bar_age_seconds' | 'market_bar_stale' | 'skip_reason'> & {
+    symbol: Symbol; market_connected: boolean; market_error: string | null;
+  };

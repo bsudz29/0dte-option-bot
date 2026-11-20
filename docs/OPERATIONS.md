@@ -75,7 +75,7 @@ positions can use fresh Alpaca quotes for closing management. No silent entry-fe
 
 ## State and recovery
 
-The default SPY entry window is 09:35–15:30 Eastern, with 15:30 excluded.
+The default ETF entry window is 09:35–15:30 Eastern, with 15:30 excluded.
 Session closing begins at 15:45. These defaults use the 15:30 opening cutoff for
 same-day SPY options published by [Alpaca](https://docs.alpaca.markets/us/docs/options-expiration-0-dte-faq-1)
 and [Robinhood](https://robinhood.com/us/en/support/articles/options-trading-hours/).
@@ -121,7 +121,7 @@ health. Never infer profitability from an infrastructure smoke test.
 
 ### Chart freshness and reconnects
 
-The current translucent candle is sampled from timestamped SPY trades (~2s polling plus
+Each current outlined candle is sampled from timestamped underlying trades (~2s polling plus
 2s dashboard delivery). Its open/high/low are sampled observations, not full-tape OHLC;
 no volume is inferred. Official completed candles replace it and exclusively drive bias
 and entry signals. Stale trade samples (>15s) disappear. Last completed-bar time stays
@@ -135,7 +135,7 @@ does not establish a fresh market feed. An OAuth expiration requiring consent st
 
 Contract discovery omits the upstream `tradability` query parameter: it has returned
 empty results for valid SPY chains. The adapter still requires each returned instrument
-to be active, tradable, the requested SPY equity chain, and the same-day expiration.
+to be active, tradable, the requested equity chain, and the same-day expiration.
 An empty universe is reported separately from contracts failing premium/spread limits.
 
 Strike-distance settings support (0, 10]% per side, defaulting to 5%. Both market-data

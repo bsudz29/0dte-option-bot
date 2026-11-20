@@ -27,11 +27,14 @@ class Model(BaseModel):
     model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
 
 
+Symbol = Literal["SPY", "QQQ", "IWM"]
+SUPPORTED_SYMBOLS = ("SPY", "QQQ", "IWM")
 MAX_STRIKE_DISTANCE_PCT = 10.0
 
 
 class Settings(Model):
-    symbol: Literal["SPY"] = "SPY"
+    symbol: Symbol = "SPY"
+    enabled_symbols: list[Symbol] = Field(default_factory=lambda: ["SPY"], min_length=1, max_length=3)
     entry_preset: Literal["confirmed_breakout", "confirmed_transition", "probable_breakout"] = (
         "confirmed_breakout"
     )
@@ -56,6 +59,20 @@ class Settings(Model):
     estimated_fee_per_side: float = Field(0.03, ge=0, le=5)
     quote_max_age_seconds: int = Field(10, ge=1, le=60)
 
+    @model_validator(mode="before")
+    @classmethod
+    def legacy_symbol(cls, value):
+        if isinstance(value, dict) and "enabled_symbols" not in value:
+            value = {**value, "enabled_symbols": [value.get("symbol", "SPY")]}
+        return value
+
+    @field_validator("enabled_symbols")
+    @classmethod
+    def unique_symbols(cls, value: list[Symbol]) -> list[Symbol]:
+        if len(set(value)) != len(value):
+            raise ValueError("Select each market once")
+        return value
+
     @field_validator("entry_start", "entry_end", "flatten_time")
     @classmethod
     def valid_time(cls, value: str) -> str:
@@ -66,6 +83,8 @@ class Settings(Model):
 
     @model_validator(mode="after")
     def valid_window(self) -> Settings:
+        if self.symbol not in self.enabled_symbols:
+            raise ValueError("The primary symbol must be enabled")
         if self.entry_end > "15:30":
             raise ValueError("Entry end must be at or before 15:30 ET")
         if not "09:30" <= self.entry_start < self.entry_end < self.flatten_time <= "15:45":
@@ -74,6 +93,7 @@ class Settings(Model):
 
 
 class Bar(Model):
+    symbol: Symbol = "SPY"
     timestamp: datetime
     open: float = Field(gt=0)
     high: float = Field(gt=0)
@@ -102,7 +122,7 @@ class Bar(Model):
 
 class Contract(Model):
     symbol: str
-    underlying: str = "SPY"
+    underlying: Symbol = "SPY"
     expiration: date
     strike: float = Field(gt=0)
     kind: Literal["call", "put"]
@@ -144,7 +164,7 @@ class Quote(Model):
 
 
 class SpotQuote(Model):
-    symbol: Literal["SPY"] = "SPY"
+    symbol: Symbol = "SPY"
     price: float = Field(gt=0)
     timestamp: datetime
     source: str
@@ -229,7 +249,23 @@ class Position(Model):
     last_quote_at: datetime | None = None
 
 
-class EngineState(Model):
+class MarketState(Model):
+    last_bar: Bar | None = None
+    bias: Bias = Field(default_factory=Bias)
+    previous_qualifying: bool = False
+    previous_direction: str = "flat"
+    bars: list[Bar] = Field(default_factory=list)
+    live_quote: SpotQuote | None = None
+    forming_candle: FormingCandle | None = None
+    live_quote_error: str | None = None
+    market_data_requested_at: datetime | None = None
+    market_data_received_at: datetime | None = None
+    market_connected: bool = False
+    market_error: str | None = None
+    skip_reason: str = "Waiting for data"
+
+
+class EngineState(MarketState):
     mode: Literal["PAPER"] = "PAPER"
     paused: bool = True
     pause_reason: str = "Start paused; configure credentials and resume when ready"
@@ -239,10 +275,6 @@ class EngineState(Model):
     day_start_realized: float = 0
     entries_today: int = 0
     last_entry_at: datetime | None = None
-    last_bar: Bar | None = None
-    bias: Bias = Field(default_factory=Bias)
-    previous_qualifying: bool = False
-    previous_direction: str = "flat"
     position: Position | None = None
     order: Order | None = None
     order_contract: Contract | None = None
@@ -258,14 +290,8 @@ class EngineState(Model):
     connected: bool = False
     reconciled: bool = False
     error: str | None = None
-    skip_reason: str = "Waiting for data"
     heartbeat: datetime | None = None
-    bars: list[Bar] = Field(default_factory=list)
-    live_quote: SpotQuote | None = None
-    forming_candle: FormingCandle | None = None
-    live_quote_error: str | None = None
-    market_data_requested_at: datetime | None = None
-    market_data_received_at: datetime | None = None
+    markets: dict[Symbol, MarketState] = Field(default_factory=dict)
 
     @property
     def unrealized(self) -> float:

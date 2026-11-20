@@ -118,7 +118,7 @@ def test_settings_validation_and_timezone(at):
     with pytest.raises(ValidationError):
         Settings(initial_stop_pct=float("nan"))
     with pytest.raises(ValidationError):
-        Settings(symbol="QQQ")
+        Settings(symbol="DIA")
     assert session_times(at, Settings())[0].hour == 9
 
 

@@ -126,7 +126,7 @@ def entry_block(state: EngineState, at: datetime, *, allow_indicative: bool = Fa
 
 def choose_contract(
     contracts: list[Contract], quotes: dict[str, Quote], *, direction: str, spot: float,
-    at: datetime, state: EngineState,
+    at: datetime, state: EngineState, symbol: str | None = None,
 ) -> tuple[Contract, Quote] | None:
     c = state.settings
     available = 200 + state.realized
@@ -135,7 +135,7 @@ def choose_contract(
     for contract in contracts:
         q = quotes.get(contract.symbol)
         if (not contract.tradable or contract.multiplier != 100 or contract.kind != kind
-            or contract.underlying != "SPY" or contract.expiration != at.astimezone(ET).date()
+            or contract.underlying != (symbol or c.symbol) or contract.expiration != at.astimezone(ET).date()
             or (contract.known_at is not None and contract.known_at > at)):
             continue
         distance = abs(contract.strike - spot) / spot * 100

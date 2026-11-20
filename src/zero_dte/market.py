@@ -14,17 +14,27 @@ from mcp.client.auth import OAuthClientProvider
 from mcp.client.streamable_http import streamable_http_client
 from mcp.shared.auth import OAuthClientInformationFull, OAuthClientMetadata, OAuthToken
 
-from .models import MAX_STRIKE_DISTANCE_PCT, Bar, Contract, Quote, SpotQuote, now_utc
+from .models import (
+    MAX_STRIKE_DISTANCE_PCT,
+    SUPPORTED_SYMBOLS,
+    Bar,
+    Contract,
+    Quote,
+    SpotQuote,
+    Symbol,
+    now_utc,
+)
 from .rules import ET
 
 
 class MarketDataProvider(Protocol):
     name: str
     quality: str
-    async def bars(self, since: datetime | None, at: datetime) -> list[Bar]: ...
-    async def contracts(self, spot: float, at: datetime, *, max_distance_pct: float = 5) -> list[Contract]: ...
+    async def bars(self, since: datetime | None, at: datetime, *, symbol: Symbol = "SPY") -> list[Bar]: ...
+    async def contracts(self, spot: float, at: datetime, *, max_distance_pct: float = 5,
+                        symbol: Symbol = "SPY") -> list[Contract]: ...
     async def quotes(self, symbols: list[str]) -> dict[str, Quote]: ...
-    async def spot_quote(self) -> SpotQuote: ...
+    async def spot_quote(self, *, symbol: Symbol = "SPY") -> SpotQuote: ...
     async def close(self) -> None: ...
 
 
@@ -35,8 +45,8 @@ def strike_bounds(spot: float, max_distance_pct: float) -> tuple[float, float]:
     return spot * (1-fraction), spot * (1+fraction)
 
 
-def stock_bar(raw: dict) -> Bar:
-    return Bar(timestamp=raw["t"], open=raw["o"], high=raw["h"], low=raw["l"],
+def stock_bar(raw: dict, symbol: Symbol = "SPY") -> Bar:
+    return Bar(symbol=symbol, timestamp=raw["t"], open=raw["o"], high=raw["h"], low=raw["l"],
                close=raw["c"], volume=raw["v"])
 
 
@@ -56,19 +66,19 @@ class AlpacaData:
     async def close(self):
         await self.client.aclose()
 
-    async def spot_quote(self):
-        response = await self.client.get("https://data.alpaca.markets/v2/stocks/SPY/trades/latest",
+    async def spot_quote(self, *, symbol: Symbol = "SPY"):
+        response = await self.client.get(f"https://data.alpaca.markets/v2/stocks/{symbol}/trades/latest",
                                          params={"feed": self.stock_feed})
         response.raise_for_status()
         trade = response.json()["trade"]
-        return SpotQuote(price=trade["p"], timestamp=trade["t"], source=self.name,
+        return SpotQuote(symbol=symbol, price=trade["p"], timestamp=trade["t"], source=self.name,
                          quality="real" if self.stock_feed == "sip" else "limited")
 
-    async def bars(self, since, at):
+    async def bars(self, since, at, *, symbol: Symbol = "SPY"):
         # Ten calendar days warm EMA/ATR while memory stays bounded.
         start = since or at - timedelta(days=10)
         result: list[Bar] = []
-        params = {"symbols": "SPY", "timeframe": "1Min", "start": start.isoformat(),
+        params = {"symbols": symbol, "timeframe": "1Min", "start": start.isoformat(),
                   "end": at.isoformat(), "feed": self.stock_feed, "adjustment": "raw",
                   "limit": 10000, "sort": "asc"}
         for _ in range(20):
@@ -76,17 +86,17 @@ class AlpacaData:
                                              params=params)
             response.raise_for_status()
             raw = response.json()
-            result.extend(stock_bar(b) for b in raw.get("bars", {}).get("SPY", []))
+            result.extend(stock_bar(b, symbol) for b in raw.get("bars", {}).get(symbol, []))
             token = raw.get("next_page_token")
             if not token:
                 return result
             params["page_token"] = token
         raise ValueError("Bar pagination exceeded safe bound")
 
-    async def contracts(self, spot, at, *, max_distance_pct=5):
+    async def contracts(self, spot, at, *, max_distance_pct=5, symbol: Symbol = "SPY"):
         lower, upper = strike_bounds(spot, max_distance_pct)
         day = at.astimezone(ET).date()
-        params = {"underlying_symbols": "SPY", "expiration_date": day.isoformat(),
+        params = {"underlying_symbols": symbol, "expiration_date": day.isoformat(),
                   "status": "active", "strike_price_gte": str(lower),
                   "strike_price_lte": str(upper), "limit": 1000}
         result = []
@@ -97,7 +107,8 @@ class AlpacaData:
             raw = response.json()
             for item in raw.get("option_contracts", []):
                 result.append(Contract(
-                    symbol=item["symbol"], expiration=item["expiration_date"],
+                    symbol=item["symbol"], underlying=item.get("underlying_symbol", symbol),
+                    expiration=item["expiration_date"],
                     strike=float(item["strike_price"]), kind=item["type"],
                     multiplier=int(float(item.get("size", 100))),
                     tradable=item.get("tradable", False), known_at=at,
@@ -302,47 +313,49 @@ class RobinhoodData:
             raw = next(json.loads(c.text) for c in result.content if c.type == "text")
         return raw.get("data", raw)
 
-    async def bars(self, since, at):
+    async def bars(self, since, at, *, symbol: Symbol = "SPY"):
         # Respect the server's 5000-bar cap: request chunks of <= 2 extended-hours days.
         start = since or at - timedelta(days=10)
         result = []
         while start < at:
             end = min(start + timedelta(days=2), at)
             raw = await self.call("get_equity_historicals", {
-                "symbols": ["SPY"], "start_time": start.isoformat(), "end_time": end.isoformat(),
+                "symbols": [symbol], "start_time": start.isoformat(), "end_time": end.isoformat(),
                 "interval": "minute", "bounds": "extended", "adjustment_type": "none",
             })
             for item in raw.get("results") or []:
+                if not item or item.get("symbol", symbol) != symbol:
+                    continue
                 for b in item.get("bars") or []:
                     if b and not b.get("interpolated"):
-                        result.append(Bar(timestamp=b["begins_at"], open=b["open_price"],
+                        result.append(Bar(symbol=symbol, timestamp=b["begins_at"], open=b["open_price"],
                                           high=b["high_price"], low=b["low_price"],
                                           close=b["close_price"], volume=b["volume"]))
             start = end
         return sorted({b.timestamp: b for b in result}.values(), key=lambda b: b.timestamp)
 
-    async def spot_quote(self):
-        raw = await self.call("get_equity_quotes", {"symbols": ["SPY"]})
+    async def spot_quote(self, *, symbol: Symbol = "SPY"):
+        raw = await self.call("get_equity_quotes", {"symbols": [symbol]})
         candidates = []
         for result in raw.get("results") or []:
             quote = result.get("quote") if result else None
-            if not quote or quote.get("symbol") != "SPY" or not quote.get("has_traded"):
+            if not quote or quote.get("symbol") != symbol or not quote.get("has_traded"):
                 continue
             for price_field, time_field in (
                 ("last_trade_price", "venue_last_trade_time"),
                 ("last_non_reg_trade_price", "venue_last_non_reg_trade_time"),
             ):
                 if quote.get(price_field) and quote.get(time_field) and float(quote[price_field]) > 0:
-                    candidates.append(SpotQuote(price=quote[price_field], timestamp=quote[time_field],
+                    candidates.append(SpotQuote(symbol=symbol, price=quote[price_field], timestamp=quote[time_field],
                                                  source=self.name))
         if not candidates:
-            raise RuntimeError("No timestamped SPY trade is available")
+            raise RuntimeError(f"No timestamped {symbol} trade is available")
         return max(candidates, key=lambda quote: quote.timestamp)
 
-    async def contracts(self, spot, at, *, max_distance_pct=5):
+    async def contracts(self, spot, at, *, max_distance_pct=5, symbol: Symbol = "SPY"):
         lower, upper = strike_bounds(spot, max_distance_pct)
         day = at.astimezone(ET).date()
-        chains = await self.call("get_option_chains", {"underlying_symbol": "SPY"})
+        chains = await self.call("get_option_chains", {"underlying_symbol": symbol})
         result = []
         for chain in chains.get("chains") or []:
             if day.isoformat() not in (chain.get("expiration_dates") or []):
@@ -357,7 +370,7 @@ class RobinhoodData:
                     if (not item or item.get("state") != "active"
                         or item.get("tradability") != "tradable"
                         or item.get("chain_id") != chain["id"]
-                        or item.get("chain_symbol") != "SPY"
+                        or item.get("chain_symbol") != symbol
                         or item.get("expiration_date") != day.isoformat()
                         or item.get("underlying_type") != "equity"
                         or item.get("type") not in {"call", "put"}):
@@ -366,14 +379,14 @@ class RobinhoodData:
                     if not lower <= strike <= upper:
                         continue
                     letter = "C" if item["type"] == "call" else "P"
-                    symbol = f"SPY{day:%y%m%d}{letter}{round(strike * 1000):08d}"
-                    self.ids[symbol] = item["id"]
+                    option = f"{symbol}{day:%y%m%d}{letter}{round(strike * 1000):08d}"
+                    self.ids[option] = item["id"]
                     ticks = item["min_ticks"]
                     # Reject unfamiliar tiered tick schedules rather than round incorrectly.
                     if ticks["above_tick"] != ticks["below_tick"]:
                         continue
                     result.append(Contract(
-                        symbol=symbol, expiration=day, strike=strike, kind=item["type"],
+                        symbol=option, underlying=symbol, expiration=day, strike=strike, kind=item["type"],
                         multiplier=int(float(item["trade_value_multiplier"])),
                         tick=float(ticks["below_tick"]),
                         tradable=item["tradability"] == "tradable", known_at=at,
@@ -390,8 +403,11 @@ class RobinhoodData:
         if missing:
             # Rebuild mapping after engine restart using OCC strikes from known bot contracts.
             for symbol in missing:
+                underlying = symbol[:-15]
+                if underlying not in SUPPORTED_SYMBOLS:
+                    raise ValueError("Unsupported option underlying")
                 strike = int(symbol[-8:]) / 1000
-                await self.contracts(strike, now_utc())
+                await self.contracts(strike, now_utc(), symbol=underlying)
         ids = {self.ids[s]: s for s in symbols if s in self.ids}
         result = {}
         identifiers = list(ids)

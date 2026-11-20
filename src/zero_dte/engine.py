@@ -5,6 +5,7 @@ import json
 import logging
 import os
 import uuid
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 
 import httpx
@@ -15,11 +16,13 @@ from .models import (
     Bar,
     Contract,
     FormingCandle,
+    MarketState,
     Order,
     Position,
     Quote,
     Settings,
     SpotQuote,
+    Symbol,
     money,
     now_utc,
     tick_price,
@@ -34,7 +37,15 @@ class Engine:
     def __init__(self, store: Store, broker: Broker, *, allow_indicative: bool = False):
         self.store, self.broker = store, broker
         self.state, raw = store.load()
-        self.indicator = BiasIndicator.restore(self.state.settings, raw)
+        self.indicators = {
+            self.state.settings.symbol: BiasIndicator.restore(self.state.settings, raw),
+            **{symbol: BiasIndicator.restore(self.state.settings, data)
+               for symbol, data in raw.get("markets", {}).items()},
+        }
+        for market in [self.state, *self.state.markets.values()]:
+            market.market_connected = False
+            market.live_quote = None
+            market.forming_candle = None
         self.allow_indicative = allow_indicative
         self.state.reconciled = False
         self.state.connected = False
@@ -54,12 +65,37 @@ class Engine:
                 "reason": "Separate aligned-entry filter; original Pine scoring preserved",
             })
 
+    @property
+    def indicator(self) -> BiasIndicator:
+        return self.indicator_for(self.state.settings.symbol)
+
+    @indicator.setter
+    def indicator(self, indicator: BiasIndicator):
+        self.indicators[self.state.settings.symbol] = indicator
+
+    def indicator_for(self, symbol: Symbol) -> BiasIndicator:
+        if symbol not in self.indicators:
+            self.indicators[symbol] = BiasIndicator(self.state.settings)
+        return self.indicators[symbol]
+
+    def market(self, symbol: Symbol) -> MarketState:
+        if symbol == self.state.settings.symbol:
+            return self.state
+        if symbol not in self.state.markets:
+            self.state.markets[symbol] = MarketState()
+        return self.state.markets[symbol]
+
     def persist(self, *, trade=None):
-        self.store.save(self.state, self.indicator.dump(), trade=trade)
+        raw = self.indicator.dump()
+        raw["markets"] = {symbol: indicator.dump() for symbol, indicator in self.indicators.items()
+                          if symbol != self.state.settings.symbol}
+        self.store.save(self.state, raw, trade=trade)
 
     def observe_spot(self, quote: SpotQuote, at: datetime):
         """Display-only sampled candle. Never advance indicators or evaluate an entry here."""
-        s = self.state
+        if quote.symbol not in self.state.settings.enabled_symbols:
+            return
+        s = self.market(quote.symbol)
         age = (at-quote.timestamp).total_seconds()
         if not 0 <= age <= 15:
             s.live_quote_error = "Underlying last trade is stale or future-dated"
@@ -90,7 +126,8 @@ class Engine:
             s.session_date = day
             s.entries_today = 0
             s.day_start_realized = s.realized
-            s.previous_qualifying = False
+            for market in [s, *s.markets.values()]:
+                market.previous_qualifying = False
             if s.halted_date and s.halted_date != day:
                 s.halted_date = None
                 # Manual pause and unresolved positions survive session changes.
@@ -235,18 +272,29 @@ class Engine:
         if s.position or s.order or not s.pending_settings:
             return
         old, new = s.settings, s.pending_settings
+        if old.symbol != new.symbol:
+            previous = MarketState.model_validate({
+                name: getattr(s, name) for name in MarketState.model_fields
+            })
+            selected = s.markets.pop(new.symbol, MarketState())
+            s.markets[old.symbol] = previous
+            for name in MarketState.model_fields:
+                setattr(s, name, getattr(selected, name))
         s.settings, s.pending_settings = new, None
         s.config_version += 1
-        s.previous_qualifying = False
-        if (old.lookback, old.momentum_bars, old.extended_hours) != (
+        reset = (old.lookback, old.momentum_bars, old.extended_hours) != (
             new.lookback, new.momentum_bars, new.extended_hours
-        ):
-            # Re-fetch historical bars rather than reseeding from only the chart buffer.
-            self.indicator = BiasIndicator(new)
-            s.last_bar, s.bars = None, []
-            s.bias.ready = False
-        else:
-            self.indicator.settings = new
+        )
+        for symbol in set(self.indicators) | set(new.enabled_symbols):
+            market = self.market(symbol)
+            market.previous_qualifying = False
+            if reset:
+                self.indicators[symbol] = BiasIndicator(new)
+                market.last_bar, market.bars = None, []
+                market.bias.ready = False
+                market.forming_candle, market.live_quote = None, None
+            else:
+                self.indicator_for(symbol).settings = new
 
     async def commands(self, at: datetime):
         s = self.state
@@ -291,28 +339,31 @@ class Engine:
                 self.store.acknowledge(command["id"], str(error), rejected=True)
 
     async def on_bar(self, bar: Bar, at: datetime, contracts: list[Contract],
-                     quotes: dict[str, Quote], *, entries: bool = True):
+                     quotes: dict[str, Quote], *, entries: bool = True, quote_loader=None):
         s = self.state
-        if bar.available_at > at or (s.last_bar and bar.timestamp <= s.last_bar.timestamp):
+        if bar.symbol not in s.settings.enabled_symbols:
+            return
+        market = self.market(bar.symbol)
+        if bar.available_at > at or (market.last_bar and bar.timestamp <= market.last_bar.timestamp):
             return
         local = bar.timestamp.astimezone(ET)
         clock = local.hour * 60 + local.minute
         low, high = (240, 1200) if s.settings.extended_hours else (570, 960)
         if bar.interpolated or not low <= clock < high:
             return
-        previous = s.last_bar
-        s.bias = self.indicator.update(bar)
-        s.last_bar = bar
-        if s.forming_candle and s.forming_candle.timestamp <= bar.timestamp:
-            s.forming_candle = None
-        s.bars = (s.bars + [bar])[-360:]
-        alignment = entry_alignment(s.bias, bar)
-        signal = qualifying(s.settings, s.bias, bar, previous)
-        was_qualifying = s.previous_qualifying and s.previous_direction == s.bias.direction
-        s.previous_qualifying = signal
-        s.previous_direction = s.bias.direction
+        previous = market.last_bar
+        market.bias = self.indicator_for(bar.symbol).update(bar)
+        market.last_bar = bar
+        if market.forming_candle and market.forming_candle.timestamp <= bar.timestamp:
+            market.forming_candle = None
+        market.bars = (market.bars + [bar])[-360:]
+        alignment = entry_alignment(market.bias, bar)
+        signal = qualifying(s.settings, market.bias, bar, previous)
+        was_qualifying = market.previous_qualifying and market.previous_direction == market.bias.direction
+        market.previous_qualifying = signal
+        market.previous_direction = market.bias.direction
         self.store.record("bar", {**bar.model_dump(mode="json"),
-                                  "bias": s.bias.model_dump(mode="json"),
+                                  "bias": market.bias.model_dump(mode="json"),
                                   "entry_alignment": alignment.model_dump(mode="json"),
                                   "provider": s.provider, "quality": s.feed_quality,
                                   "config_version": s.config_version, "warmup": not entries})
@@ -320,42 +371,53 @@ class Engine:
             return
         self.roll_session(at)
         if (at - bar.available_at).total_seconds() > 30:
-            s.skip_reason = "Delayed candle; recording only"
+            market.skip_reason = "Delayed candle; recording only"
             return
         blocked = entry_block(s, at, allow_indicative=self.allow_indicative)
         if blocked:
-            s.skip_reason = blocked
+            market.skip_reason = blocked
             return
         if s.settings.require_alignment and alignment.status != "aligned":
-            s.skip_reason = "Alignment filter: " + "; ".join(alignment.reasons)
+            market.skip_reason = "Alignment filter: " + "; ".join(alignment.reasons)
             return
         if not signal or was_qualifying:
-            s.skip_reason = "Waiting for a new qualifying signal"
+            market.skip_reason = "Waiting for a new qualifying signal"
             return
+        contracts = [contract for contract in contracts if contract.underlying == bar.symbol]
         if not contracts:
-            s.skip_reason = "No eligible SPY 0DTE contracts returned by market-data provider"
+            market.skip_reason = f"No eligible {bar.symbol} 0DTE contracts returned by market-data provider"
             return
+        if quote_loader is not None:
+            quotes = await quote_loader([contract.symbol for contract in contracts])
+            at = now_utc()
+            if (at - bar.available_at).total_seconds() > 30:
+                market.skip_reason = "Delayed candle; recording only"
+                return
+            blocked = entry_block(s, at, allow_indicative=self.allow_indicative)
+            if blocked:
+                market.skip_reason = blocked
+                return
         if not quotes:
-            s.skip_reason = "No option quotes returned for eligible contracts"
+            market.skip_reason = "No option quotes returned for eligible contracts"
             return
-        selected = choose_contract(contracts, quotes, direction=s.bias.direction, spot=bar.close,
-                                   at=at, state=s)
+        selected = choose_contract(contracts, quotes, direction=market.bias.direction, spot=bar.close,
+                                   at=at, state=s, symbol=bar.symbol)
         if selected is None:
-            s.skip_reason = "No affordable contract meets spread, distance, liquidity, and risk filters"
+            market.skip_reason = "No affordable contract meets spread, distance, liquidity, and risk filters"
             return
         contract, quote = selected
         if quote.quality != "real" and not self.allow_indicative:
-            s.skip_reason = "Option quote is not real market data"
+            market.skip_reason = "Option quote is not real market data"
             return
         account = await self.broker.account()
         if not account["active"] or account["options_level"] < 2:
-            s.skip_reason = "Paper account needs active trading and long-option approval"
+            market.skip_reason = "Paper account needs active trading and long-option approval"
             return
         if account["buying_power"] < quote.ask * 100 + 2 * s.settings.estimated_fee_per_side:
-            s.skip_reason = "Broker options buying power is insufficient"
+            market.skip_reason = "Broker options buying power is insufficient"
             return
-        s.skip_reason = "Entry submitted"
-        await self.place(contract, "buy", quote.ask, at, f"{s.settings.entry_preset}: {s.bias.direction}")
+        market.skip_reason = "Entry submitted"
+        await self.place(contract, "buy", quote.ask, at, f"{s.settings.entry_preset}: {market.bias.direction}")
 
     async def manage(self, quotes: dict[str, Quote], at: datetime):
         s = self.state
@@ -370,7 +432,7 @@ class Engine:
             s.halted_date = at.astimezone(ET).date().isoformat()
             s.paused, s.pause_reason = True, "Daily loss limit"
         if p:
-            reason = exit_reason(p, quote, at, s.bias, flatten=s.flatten_requested,
+            reason = exit_reason(p, quote, at, self.market(p.contract.underlying).bias, flatten=s.flatten_requested,
                                  daily_halt=s.halted_date == s.session_date)
             if reason and not s.order:
                 if quote is None or not quote.valid or not quote.fresh(
@@ -388,26 +450,38 @@ class Engine:
         self.persist()
 
 
+@dataclass
+class MarketPoll:
+    bars_task: asyncio.Task | None = None
+    contracts_task: asyncio.Task | None = None
+    live_task: asyncio.Task | None = None
+    last_bars: datetime | None = None
+    last_contracts: datetime | None = None
+    last_live: datetime | None = None
+    revision: int = 0
+    distance: float | None = None
+    contracts: list[Contract] = field(default_factory=list)
+
+
 async def run_engine(store: Store, broker: Broker, provider, stop: asyncio.Event,
                      *, fallback=None, allow_indicative=False, bar_request_timeout_seconds=45):
     engine = Engine(store, broker, allow_indicative=allow_indicative)
     s = engine.state
     s.provider, s.feed_quality = provider.name, provider.quality
-    last_bars = last_reconcile = last_contracts = now_utc() - timedelta(days=1)
-    contracts: list[Contract] = []
-    bars_task: asyncio.Task | None = None
-    bars_revision = s.settings_revision
-    contracts_task: asyncio.Task | None = None
-    requested_contract_distance: float | None = None
-    live_task: asyncio.Task | None = None
-    last_live = now_utc()-timedelta(days=1)
-    exiting = False
+    polls: dict[Symbol, MarketPoll] = {}
+    last_reconcile = now_utc() - timedelta(days=1)
     shutdown_deadline = None
     engine.persist()
+
+    async def read_quotes(symbols):
+        quotes = await provider.quotes(symbols)
+        for quote in quotes.values():
+            store.record("quote", quote.model_dump(mode="json"))
+        return quotes
+
     while True:
         at = now_utc()
-        if stop.is_set() and not exiting:
-            exiting = True
+        if stop.is_set() and shutdown_deadline is None:
             shutdown_deadline = at + timedelta(seconds=60)
             s.paused, s.pause_reason, s.flatten_requested = True, "Graceful shutdown", True
             engine.persist()
@@ -421,107 +495,125 @@ async def run_engine(store: Store, broker: Broker, provider, stop: asyncio.Event
                     s.error = f"{type(error).__name__}: broker reconciliation required"
                     log.error("Broker reconciliation failed (%s)", type(error).__name__)
                 last_reconcile = at
-            if (bars_task and not bars_task.done() and s.market_data_requested_at
-                and (at-s.market_data_requested_at).total_seconds() > bar_request_timeout_seconds):
-                bars_task.cancel()
-                await asyncio.gather(bars_task, return_exceptions=True)
-                bars_task = None
-                last_bars = at-timedelta(seconds=10)
-                s.connected = False
-                s.error = "Market-data request timed out; reconnecting"
-                store.event("market_data_timeout", {"timeout_seconds": bar_request_timeout_seconds})
-                if hasattr(provider, "reset"):
-                    await provider.reset()
-            symbols = [s.position.contract.symbol] if s.position else []
+            # Existing exposure always gets the first quote read of the loop.
             quotes = {}
-            # Exits never wait for a historical warmup or chain scan.
-            if symbols:
+            if s.position:
+                symbols = [s.position.contract.symbol]
                 try:
-                    quotes = await provider.quotes(symbols)
+                    quotes = await read_quotes(symbols)
                 except Exception:
                     if fallback is None:
                         raise
                     quotes = await fallback.quotes(symbols)
                     s.error = "Primary feed failed; Alpaca quotes used only for closing management"
-                for q in quotes.values():
-                    store.record("quote", q.model_dump(mode="json"))
             await engine.manage(quotes, now_utc())
-            if live_task and live_task.done():
+            enabled = s.settings.enabled_symbols
+            for symbol in list(polls):
+                if symbol not in enabled:
+                    removed = polls.pop(symbol)
+                    tasks = [task for task in (removed.bars_task, removed.contracts_task,
+                                               removed.live_task) if task]
+                    for task in tasks:
+                        task.cancel()
+                    await asyncio.gather(*tasks, return_exceptions=True)
+                    engine.market(symbol).market_connected = False
+            for symbol in enabled:
+                market = engine.market(symbol)
+                poll = polls.setdefault(symbol, MarketPoll())
+                # Preserve the default provider call signature for existing SPY integrations.
+                kwargs = {} if symbol == "SPY" else {"symbol": symbol}
                 try:
-                    engine.observe_spot(live_task.result(), now_utc())
+                    if (poll.bars_task and not poll.bars_task.done()
+                        and market.market_data_requested_at
+                        and (at-market.market_data_requested_at).total_seconds()
+                        > bar_request_timeout_seconds):
+                        poll.bars_task.cancel()
+                        await asyncio.gather(poll.bars_task, return_exceptions=True)
+                        poll.bars_task = None
+                        poll.last_bars = at-timedelta(seconds=10)
+                        market.market_connected = False
+                        market.market_error = "Market-data request timed out; reconnecting"
+                        store.event("market_data_timeout", {
+                            "symbol": symbol, "timeout_seconds": bar_request_timeout_seconds})
+                        if hasattr(provider, "reset"):
+                            await provider.reset()
+                    if poll.live_task and poll.live_task.done():
+                        try:
+                            engine.observe_spot(poll.live_task.result(), now_utc())
+                        except Exception as error:
+                            market.live_quote_error = f"Live price unavailable ({type(error).__name__})"
+                        finally:
+                            poll.live_task = None
+                    local = at.astimezone(ET)
+                    minute = local.hour*60+local.minute
+                    live_session = local.weekday() < 5 and (
+                        240 <= minute < 1200 if s.settings.extended_hours else 570 <= minute < 960
+                    )
+                    if (shutdown_deadline is None and live_session and poll.live_task is None
+                        and hasattr(provider, "spot_quote")
+                        and (poll.last_live is None or (at-poll.last_live).total_seconds() >= 2)):
+                        poll.live_task = asyncio.create_task(asyncio.wait_for(
+                            provider.spot_quote(**kwargs), timeout=30))
+                        poll.last_live = at
+                    if poll.contracts_task and poll.contracts_task.done():
+                        try:
+                            found = poll.contracts_task.result()
+                            if poll.distance == s.settings.max_strike_distance_pct:
+                                poll.contracts = [c for c in found if c.underlying == symbol]
+                                store.record("contracts", {"known_at": now_utc().isoformat(),
+                                    "symbol": symbol, "max_distance_pct": poll.distance,
+                                    "contracts": [c.model_dump(mode="json") for c in poll.contracts]})
+                        finally:
+                            poll.contracts_task = None
+                    if poll.bars_task and poll.bars_task.done():
+                        try:
+                            bars = poll.bars_task.result() if poll.revision == s.settings_revision else []
+                            if any(bar.symbol != symbol for bar in bars):
+                                raise ValueError("Market data returned a different underlying")
+                            market.market_data_received_at = now_utc()
+                            market.market_connected, market.market_error = True, None
+                            s.connected = any(engine.market(ticker).market_connected for ticker in enabled)
+                            if bars:
+                                if ((poll.last_contracts is None
+                                     or (at-poll.last_contracts).total_seconds() >= 60
+                                     or poll.distance != s.settings.max_strike_distance_pct)
+                                    and not s.position and poll.contracts_task is None):
+                                    poll.distance = s.settings.max_strike_distance_pct
+                                    poll.contracts_task = asyncio.create_task(provider.contracts(
+                                        bars[-1].close, at, max_distance_pct=poll.distance, **kwargs))
+                                    poll.last_contracts = at
+                                completed = [bar for bar in bars if bar.available_at <= now_utc()]
+                                for index, bar in enumerate(completed):
+                                    await engine.on_bar(
+                                        bar, now_utc(), poll.contracts, {},
+                                        entries=index == len(completed)-1, quote_loader=read_quotes)
+                                await engine.manage({}, now_utc())
+                        finally:
+                            poll.bars_task = None
+                    if (shutdown_deadline is None and poll.bars_task is None
+                        and (poll.last_bars is None or (at-poll.last_bars).total_seconds() >= 10)):
+                        poll.bars_task = asyncio.create_task(provider.bars(
+                            market.last_bar.timestamp if market.last_bar else None, at, **kwargs))
+                        poll.revision = s.settings_revision
+                        market.market_data_requested_at = at
+                        poll.last_bars = at
                 except Exception as error:
-                    s.live_quote_error = f"Live price unavailable ({type(error).__name__})"
-                finally:
-                    live_task = None
-            local = at.astimezone(ET)
-            minute = local.hour*60+local.minute
-            live_session = local.weekday() < 5 and (
-                240 <= minute < 1200 if s.settings.extended_hours else 570 <= minute < 960
-            )
-            if (not exiting and live_session and live_task is None and hasattr(provider, "spot_quote")
-                and (at-last_live).total_seconds() >= 2):
-                live_task = asyncio.create_task(asyncio.wait_for(provider.spot_quote(), timeout=30))
-                last_live = at
-            if contracts_task and contracts_task.done():
-                try:
-                    found = contracts_task.result()
-                    if requested_contract_distance == s.settings.max_strike_distance_pct:
-                        contracts = found
-                        store.record("contracts", {"known_at": now_utc().isoformat(),
-                            "max_distance_pct": requested_contract_distance, "contracts": [
-                                c.model_dump(mode="json") for c in contracts
-                            ]})
-                finally:
-                    contracts_task = None
-            if bars_task and bars_task.done():
-                try:
-                    bars = bars_task.result() if bars_revision == s.settings_revision else []
-                    s.market_data_received_at = now_utc()
-                    s.connected = True
-                    if bars:
-                        spot = bars[-1].close
-                        if (((at - last_contracts).total_seconds() >= 60
-                             or requested_contract_distance != s.settings.max_strike_distance_pct)
-                            and not s.position and contracts_task is None):
-                            requested_contract_distance = s.settings.max_strike_distance_pct
-                            contracts_task = asyncio.create_task(provider.contracts(
-                                spot, at, max_distance_pct=requested_contract_distance
-                            ))
-                            last_contracts = at
-                        if not s.position and not s.paused:
-                            candidates = [c.symbol for c in contracts if abs(c.strike - spot) / spot
-                                          <= s.settings.max_strike_distance_pct / 100]
-                            quotes.update(await provider.quotes(candidates))
-                            for q in quotes.values():
-                                store.record("quote", q.model_dump(mode="json"))
-                        completed = [b for b in bars if b.available_at <= now_utc()]
-                        for index, bar in enumerate(completed):
-                            await engine.on_bar(bar, now_utc(), contracts, quotes,
-                                                entries=index == len(completed) - 1)
-                        await engine.manage(quotes, now_utc())
-                except Exception:
-                    s.connected = False
-                    raise
-                finally:
-                    bars_task = None
-            if not exiting and bars_task is None and (at - last_bars).total_seconds() >= 10:
-                bars_task = asyncio.create_task(provider.bars(
-                    s.last_bar.timestamp if s.last_bar else None, at
-                ))
-                bars_revision = s.settings_revision
-                s.market_data_requested_at = at
-                last_bars = at
-            s.heartbeat = now_utc()
-            if s.error and s.reconciled and s.connected and not s.position:
+                    market.market_connected = False
+                    market.market_error = f"{type(error).__name__}: market data unavailable"
+                    log.error("%s data operation failed (%s)", symbol, type(error).__name__)
+            s.connected = any(engine.market(symbol).market_connected for symbol in enabled)
+            if not s.connected:
+                s.error = "Market data unavailable for all enabled markets; entries blocked"
+            elif s.error and s.reconciled and not s.position:
                 s.error = None
         except Exception as error:
-            # Do not log HTTP URLs/headers or OAuth payloads, which can contain credentials.
             s.error = f"{type(error).__name__}: broker/data operation failed; entries blocked"
             s.connected = False
             log.error("Engine operation failed (%s)", type(error).__name__)
         finally:
+            s.heartbeat = now_utc()
             engine.persist()
-        if exiting and not s.position and not s.order:
+        if shutdown_deadline and not s.position and not s.order:
             break
         if shutdown_deadline and now_utc() >= shutdown_deadline:
             s.error = "Shutdown deadline: broker exposure may remain; inspect paper account"
@@ -531,8 +623,9 @@ async def run_engine(store: Store, broker: Broker, provider, stop: asyncio.Event
         if at.minute % 15 == 0:
             store.prune()
         await asyncio.sleep(1)
-    for task in (bars_task, contracts_task, live_task):
-        if task:
-            task.cancel()
-    await asyncio.gather(*(t for t in (bars_task, contracts_task, live_task) if t), return_exceptions=True)
+    tasks = [task for poll in polls.values()
+             for task in (poll.bars_task, poll.contracts_task, poll.live_task) if task]
+    for task in tasks:
+        task.cancel()
+    await asyncio.gather(*tasks, return_exceptions=True)
     return engine

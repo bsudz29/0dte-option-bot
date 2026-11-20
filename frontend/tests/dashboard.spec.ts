@@ -121,3 +121,31 @@ test('responsive desk has no horizontal overflow and controls remain reachable',
   await page.evaluate(() => new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
   await page.screenshot({path: '../artifacts/dashboard-mobile.png'});
 });
+
+test('watchlist settings persist and chart selection stays separate from shared risk', async ({page}) => {
+  await signIn(page);
+  await page.getByRole('button', {name: 'Strategy', exact: true}).click();
+  await page.getByRole('checkbox', {name: 'Enable QQQ', exact: true}).check();
+  await page.getByRole('checkbox', {name: 'Enable IWM', exact: true}).check();
+  await page.getByRole('button', {name: 'Save settings'}).click();
+  await expect(page.getByRole('status')).toContainText('Engine acknowledged');
+  await page.getByRole('button', {name: 'Overview', exact: true}).click();
+  const charts = page.getByRole('navigation', {name: 'Market charts'});
+  await charts.getByRole('button', {name: /QQQ/}).click();
+  await expect(page.getByText('Nasdaq-100 ETF', {exact: true})).toBeVisible();
+  await expect(page.getByRole('img', {name: /QQQ one-minute candlestick chart/})).toBeVisible();
+  const qqq = await page.locator('.price').innerText();
+  await charts.getByRole('button', {name: /IWM/}).click();
+  await expect(page.getByText('Russell 2000 ETF', {exact: true})).toBeVisible();
+  await expect(page.getByRole('img', {name: /IWM one-minute candlestick chart/})).toBeVisible();
+  expect(await page.locator('.price').innerText()).not.toBe(qqq);
+  await page.setViewportSize({width: 320, height: 844});
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+  await page.reload();
+  await page.getByRole('button', {name: 'Strategy', exact: true}).click();
+  for (const symbol of ['SPY', 'QQQ', 'IWM'])
+    await expect(page.getByRole('checkbox', {name: 'Enable ' + symbol, exact: true})).toBeChecked();
+  await expect(page.getByLabel('Daily loss trigger')).toHaveValue('20');
+  await expect(page.getByLabel('Maximum position premium')).toHaveValue('60');
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+});

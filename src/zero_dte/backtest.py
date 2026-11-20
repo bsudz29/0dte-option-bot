@@ -8,7 +8,7 @@ from pathlib import Path
 
 from .broker import ReplayBroker
 from .engine import Engine
-from .models import Bar, Contract, EngineState, Quote, Settings, money
+from .models import SUPPORTED_SYMBOLS, Bar, Contract, EngineState, Quote, Settings, money
 from .rules import ET, entry_block, qualifying
 
 
@@ -69,8 +69,13 @@ async def run_backtest(path: Path, config: Settings, *, latency_ms: int = 250,
     except StopIteration as error:
         raise ValueError("Empty dataset") from error
     if (manifest.get("kind") != "manifest" or manifest.get("schema_version") != 1
-        or manifest.get("underlying") != "SPY" or not manifest.get("source")):
-        raise ValueError("A schema_version=1 SPY manifest with source must be the first record")
+        or manifest.get("underlying") not in SUPPORTED_SYMBOLS or not manifest.get("source")):
+        raise ValueError("A schema_version=1 supported ETF manifest with source must be the first record")
+    underlying = manifest["underlying"]
+    if underlying not in config.enabled_symbols:
+        raise ValueError("Enable the dataset's underlying before replaying it")
+    # Each normalized dataset represents one underlying, even when live scanning uses a watchlist.
+    config = config.model_copy(update={"symbol": underlying, "enabled_symbols": [underlying]})
     trusted_quotes = manifest.get("quote_quality") == "real" and manifest.get("complete_quotes") is True
     store, broker = ReplayStore(), ReplayBroker()
     engine = Engine(store, broker)  # type: ignore[arg-type]
@@ -113,7 +118,9 @@ async def run_backtest(path: Path, config: Settings, *, latency_ms: int = 250,
         kind = record["kind"]
         counts[kind] += 1
         if kind == "contract":
-            c = Contract.model_validate(record["contract"])
+            c = Contract.model_validate({"underlying": underlying, **record["contract"]})
+            if c.underlying != underlying or c.symbol[:-15] != underlying:
+                raise ValueError("Contract underlying does not match dataset manifest")
             if c.known_at is None:
                 c.known_at = at
             if c.known_at > at:
@@ -140,7 +147,9 @@ async def run_backtest(path: Path, config: Settings, *, latency_ms: int = 250,
                     broker.fill(order.client_id, price, at)
             await engine.manage(quotes, at)
         elif kind == "bar":
-            bar = Bar.model_validate(record["bar"])
+            bar = Bar.model_validate({"symbol": underlying, **record["bar"]})
+            if bar.symbol != underlying:
+                raise ValueError("Bar underlying does not match dataset manifest")
             if bar.available_at != at:
                 raise ValueError(f"Bar events must occur at candle close at line {number}")
             previous = s.last_bar

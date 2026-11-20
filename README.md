@@ -1,6 +1,6 @@
-# Intraday · SPY paper bot
+# Intraday · ETF paper bot
 
-A paper-only SPY 0DTE scalper with a private dashboard, the supplied Bias Dashboard
+A paper-only SPY, QQQ, and IWM 0DTE scalper with a private dashboard, the supplied Bias Dashboard
 calculation port, and a historical quote replay engine. **This is experimental software;
 no profitable strategy or guaranteed loss cap is implied.**
 
@@ -36,7 +36,7 @@ not direct state writes, and an open position retains its entry configuration.
 
 - $200 internal starting budget, one long call or put, maximum $60 premium.
 - $20 daily-loss trigger including open bid-valued losses and estimated fees.
-- SPY one-minute standard candles, extended hours, LIVE bias, 90/4 inputs.
+- One-minute standard candles, extended hours, LIVE bias, 90/4 inputs for each enabled ETF.
 - Entries 09:35–15:30 Eastern; closing begins 15:45. Early-close sessions shorten these.
 - Confirmed bias + prior-candle breakout by default; change presets in Strategy.
 - Entries also require VWAP/EMA alignment, a matching signed regression slope, and
@@ -45,7 +45,7 @@ not direct state writes, and an open position retains its entry configuration.
 - Initial stop 15%; trail activates at +15%, follows highest bid by 10%; maximum hold 10 min.
 - No daily trade-count cap by default; the daily loss trigger can halt entries.
 - Five-minute default cooldown. No same-signal duplicate entries.
-- Nearest qualifying strike within 0.5% of SPY; spread <= $0.05 and <= 10% of midpoint.
+- Nearest qualifying strike within 5% of the underlying; spread <= $0.05 and <= 10% of midpoint.
 - Liquidity checks require positive, fresh, noncrossed bid/ask and at least one contract
   at each side. No delta filter: Alpaca's 0DTE Greeks can be absent.
 
@@ -79,7 +79,7 @@ The Python port preserves the source calculations, including its whole-window
 regression span, five-bar pivot delay, Pine-style positive rounding, and +/-1 vote
 clamp. It evaluates closed candles; TradingView's forming candle can change intrabar.
 
-The chart samples the newest timestamped SPY trade about every two seconds, with
+Each chart samples its underlying's newest timestamped trade about every two seconds, with
 updates delivered to the dashboard every two seconds. Its translucent forming candle
 contains only observed trades (no estimated volume or full-tape OHLC), and is replaced
 by the provider's official completed bar. Samples older than 15 seconds are hidden.
@@ -149,13 +149,26 @@ calling a deployment production-validated.
 
 ## Later releases
 
-Discover actual expiration calendars before enabling QQQ, IWM, or individual stocks.
+Discover actual expiration calendars before enabling individual stocks.
 NY/MOC/ASIAN snapshots, live Robinhood execution, and multi-position trading are not
 part of this release. There is intentionally no live-mode switch in the dashboard.
 
-The contract strike search defaults to **5% above and below SPY**, configurable up to
+The contract strike search defaults to **5% above and below each underlying**, configurable up to
 **10%** in Strategy → Maximum distance from spot. The active range is sent to contract
 discovery and used again for quote selection and entry checks. A range change refreshes
 discovery on the next data poll; saved settings persist across restarts. Existing
 positions retain their entry-time settings, and changes apply to the next position.
 The premium cap, spread/liquidity checks, and daily-loss limits remain separate filters.
+
+## Markets
+
+Enable SPY, QQQ, and IWM in Strategy → Markets. Existing SPY configurations load as
+SPY-only until edited. Each market has independent closed-candle indicators,
+forming candles, signal state, and same-day contract discovery. Use the market tabs
+to change the chart being viewed. Chart selection does not change trading settings.
+
+The $200 internal budget, daily loss trigger, cooldown, entry count, and one open
+position or unresolved order apply across the whole account. The engine evaluates
+markets in their saved order, using the first eligible setup that passes every check.
+Same-day expiration must appear in the provider's actual chain calendar. An unavailable
+market records its own data error while the remaining enabled feeds continue polling.

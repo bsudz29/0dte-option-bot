@@ -5,6 +5,13 @@ include a timezone. Events are ordered by `at`; bar timestamps label minute **st
 but their event time is the minute **close**. Contract metadata must be known before
 selection, and quotes cannot precede their contract metadata.
 
+Each dataset contains one underlying, SPY, QQQ, or IWM. Set the manifest's
+`underlying` accordingly and use `--symbol QQQ` or `--symbol IWM` with `fetch-bars`,
+`backtest`, and `export-recordings`. The exporter filters the shared recording log
+to that market. Dashboard replay requires the dataset's market to be enabled.
+Reports evaluate that single market with its own history and the selected risk
+settings. Bars and contracts from another underlying are rejected.
+
 The first record is a manifest:
 
 ```json

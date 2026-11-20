@@ -41,6 +41,15 @@ async def lifespan(_):
     async def tick():
         while True:
             await engine.commands(now_utc())
+            for symbol in s.settings.enabled_symbols:
+                market = engine.market(symbol)
+                if symbol != "SPY" and not market.last_bar:
+                    scale = .85 if symbol == "QQQ" else .35
+                    for original in s.bars:
+                        bar = original.model_copy(update={"symbol": symbol,
+                            **{key: getattr(original, key)*scale for key in ("open", "high", "low", "close")}})
+                        await engine.on_bar(bar, now_utc(), [], {}, entries=False)
+                    market.market_connected = True
             if not s.position and not s.order and s.flatten_requested:
                 s.flatten_requested = False
             if live_price is not None:

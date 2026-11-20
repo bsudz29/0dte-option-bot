@@ -186,12 +186,12 @@ async def fetch_bars(args):
     output.parent.mkdir(parents=True, exist_ok=True)
     try:
         with gzip.open(output, "xt") as stream:
-            stream.write(json.dumps({"kind": "manifest", "schema_version": 1, "underlying": "SPY",
+            stream.write(json.dumps({"kind": "manifest", "schema_version": 1, "underlying": args.symbol,
                                      "source": f"Alpaca {provider.stock_feed}",
                                      "quote_quality": "none", "complete_quotes": False}) + "\n")
             while start < end:
                 chunk_end = min(start + timedelta(days=2), end)
-                for bar in await provider.bars(start, chunk_end):
+                for bar in await provider.bars(start, chunk_end, symbol=args.symbol):
                     if start <= bar.timestamp and bar.available_at <= chunk_end:
                         stream.write(json.dumps({"kind": "bar", "at": bar.available_at.isoformat(),
                                                  "bar": bar.model_dump(mode="json")}) + "\n")
@@ -218,26 +218,34 @@ def export_recordings(args):
                     payload = raw["payload"]
                     if raw["kind"] == "contracts":
                         for c in payload["contracts"]:
+                            if c.get("underlying", "SPY") != args.symbol:
+                                continue
                             record = {"kind": "contract", "at": payload["known_at"], "contract": c}
+                            record["at"] = timestamp(record["at"]).isoformat()
                             db.execute("INSERT INTO records VALUES(?,?,?)",
                                        (record["at"], 0, json.dumps(record)))
                         continue
                     if raw["kind"] == "quote":
+                        if payload["symbol"][:-15] != args.symbol:
+                            continue
                         record = {"kind": "quote", "at": payload["timestamp"], "quote": payload}
                     elif raw["kind"] == "bar":
                         from .models import Bar
 
                         bar = Bar.model_validate({k: v for k, v in payload.items() if k in Bar.model_fields})
+                        if bar.symbol != args.symbol:
+                            continue
                         record = {"kind": "bar", "at": bar.available_at.isoformat(),
                                   "bar": bar.model_dump(mode="json"), "warmup": payload["warmup"]}
                     else:
                         continue
+                    record["at"] = timestamp(record["at"]).isoformat()
                     db.execute("INSERT INTO records VALUES(?,?,?)",
                                (record["at"], 1 if record["kind"] == "quote" else 2,
                                 json.dumps(record)))
             with gzip.open(target, "xt") as stream:
                 stream.write(json.dumps({"kind": "manifest", "schema_version": 1,
-                                         "underlying": "SPY", "source": "Bot sampled recordings",
+                                         "underlying": args.symbol, "source": "Bot sampled recordings",
                                          "quote_quality": "real", "complete_quotes": False}) + "\n")
                 known = set()
                 last_bar = None
@@ -265,7 +273,7 @@ def main():
     # HTTP debug logs can reveal account IDs and OAuth callback query strings.
     for name in ("httpx", "httpcore", "mcp"):
         logging.getLogger(name).setLevel(logging.WARNING)
-    parser = argparse.ArgumentParser(description="SPY paper-only options bot")
+    parser = argparse.ArgumentParser(description="ETF paper-only options bot")
     commands = parser.add_subparsers(dest="command", required=True)
     for name in ("engine", "api", "worker", "robinhood-login"):
         commands.add_parser(name)
@@ -274,14 +282,17 @@ def main():
     replay.add_argument("--latency-ms", type=int, default=250)
     replay.add_argument("--slippage", type=float, default=0)
     replay.add_argument("--output", type=Path)
+    replay.add_argument("--symbol", choices=["SPY", "QQQ", "IWM"], default="SPY")
     backup = commands.add_parser("backup")
     backup.add_argument("destination", type=Path)
     fetch = commands.add_parser("fetch-bars")
+    fetch.add_argument("--symbol", choices=["SPY", "QQQ", "IWM"], default="SPY")
     fetch.add_argument("--start", required=True)
     fetch.add_argument("--end", required=True)
     fetch.add_argument("--output", required=True)
     export = commands.add_parser("export-recordings")
     export.add_argument("--output", required=True)
+    export.add_argument("--symbol", choices=["SPY", "QQQ", "IWM"], default="SPY")
     args = parser.parse_args()
     if args.command == "api":
         import uvicorn
@@ -297,7 +308,7 @@ def main():
     elif args.command == "robinhood-login":
         asyncio.run(robinhood_login())
     elif args.command == "backtest":
-        result = asyncio.run(run_backtest(args.dataset, Settings(), latency_ms=args.latency_ms,
+        result = asyncio.run(run_backtest(args.dataset, Settings(symbol=args.symbol), latency_ms=args.latency_ms,
                                           slippage=args.slippage))
         rendered = json.dumps(result, indent=2, allow_nan=False)
         if args.output:

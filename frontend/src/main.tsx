@@ -2,7 +2,7 @@ import React, { useCallback, useEffect, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import { Activity, ArrowDownLeft, ArrowUpRight, Check, CircleHelp, Clock3,
   LogOut, Pause, Play, RefreshCw, Square } from 'lucide-react';
-import type { Report, Settings, Snapshot } from './types';
+import type { Report, Settings, Snapshot, Symbol } from './types';
 import './style.css';
 import { MarketChart } from './PriceChart';
 import './secondary.css';
@@ -50,7 +50,7 @@ function Login({onLogin}: {onLogin: (csrf: string) => void}) {
   const [password, setPassword] = useState(''), [error, setError] = useState(''), [busy, setBusy] = useState(false);
   return <div className="login">
     <header className="masthead"><div className="masthead-inner"><Brand/><span className="paper-label">Paper trading</span></div></header>
-    <main className="login-panel"><div className="desk-label">SPY / 0DTE</div>
+    <main className="login-panel"><div className="desk-label">0DTE / Paper</div>
     <h1>Trading desk</h1><p className="muted">Sign in to your paper trading account.</p>
     <form onSubmit={async event => {
       event.preventDefault(); setBusy(true); setError('');
@@ -70,7 +70,7 @@ function Metrics({data}: {data: Snapshot}) {
   const metrics = [
     {label: 'Paper equity', value: dollars(data.equity), detail: 'Starting budget $200.00'},
     {label: 'Session P&L', value: `${pnl > 0 ? '+' : ''}${dollars(pnl)}`, tone: pnl < 0 ? 'negative' : pnl > 0 ? 'positive' : '', detail: `Daily loss trigger ${dollars(data.settings.daily_loss_limit)}`},
-    {label: 'Open exposure', value: data.position ? '1 contract' : 'Flat', detail: data.position ? `SPY ${data.position.contract.strike} ${data.position.contract.kind}` : data.order ? 'Order pending' : 'No open position'},
+    {label: 'Open exposure', value: data.position ? '1 contract' : 'Flat', detail: data.position ? `${data.position.contract.underlying} ${data.position.contract.strike} ${data.position.contract.kind}` : data.order ? 'Order pending' : 'No open position'},
     {label: 'Entries today', value: `${data.entries_today}${data.settings.max_entries_per_day == null ? '' : ` / ${data.settings.max_entries_per_day}`}`, detail: data.settings.max_entries_per_day == null ? 'No daily trade-count limit' : `Max premium ${dollars(data.settings.max_premium)}`},
   ];
   return <dl className="metrics" aria-label="Session totals">{metrics.map(m => <div className="metric" key={m.label}>
@@ -115,7 +115,7 @@ function Overview({data}: {data: Snapshot}) {
       <div className="panel-note bias-time"><Clock3 size={14}/><span>{data.last_bar ? `Candle closed ${clock(new Date(new Date(data.last_bar.timestamp).getTime() + 60000).toISOString())} ET` : 'Awaiting first candle close'}</span></div>
     </section>
   </div><div className="bottom-grid"><section className="panel"><div className="panel-head"><h2>Position</h2>{p && <span className="tag">Open</span>}</div>
-    {p ? <div className="position-content"><div className="position-title"><strong>SPY {p.contract.strike} {p.contract.kind}</strong><span className="mono">{dollars(data.unrealized)}</span></div>
+    {p ? <div className="position-content"><div className="position-title"><strong>{p.contract.underlying} {p.contract.strike} {p.contract.kind}</strong><span className="mono">{dollars(data.unrealized)}</span></div>
       <p className={`small ${data.position_quote_stale ? 'warning' : 'muted'}`}>{data.position_quote_stale ? 'Bid unavailable or stale — P&L uses the last observed bid.' : `Bid updated ${Math.max(0, Math.round(data.position_quote_age_seconds || 0))}s ago.`}</p>
       <dl className="position-grid"><div><dt>Entry</dt><dd className="mono">{dollars(p.entry_price)}</dd></div><div><dt>Last bid</dt><dd className="mono">{dollars(p.last_bid)}</dd></div>
       <div><dt>Trailing stop</dt><dd>{p.trailing_active ? 'Active' : 'Waiting for activation'}</dd></div><div><dt>Config</dt><dd>Version {p.config_version}</dd></div></dl>
@@ -174,6 +174,19 @@ function Strategy({data, save, busy}: {data: Snapshot; save: (settings: Settings
   }
   const stale = dirty && data.settings_revision !== version;
   return <form className="strategy-form" onSubmit={async e => {e.preventDefault(); try {await save(draft); setDirty(false);} catch { /* The parent announces server errors; keep edits. */ }}}>
+    <section className="panel"><div className="panel-head"><h2>Markets</h2><span className="section-meta">Shared account limits</span></div>
+      <fieldset className="market-selection"><legend className="sr-only">Markets to scan</legend>
+        {(['SPY', 'QQQ', 'IWM'] as Symbol[]).map(symbol => <label key={symbol}>
+          <input type="checkbox" aria-label={`Enable ${symbol}`} checked={draft.enabled_symbols.includes(symbol)}
+            disabled={draft.enabled_symbols.length === 1 && draft.enabled_symbols.includes(symbol)}
+            onChange={event => {
+              const enabled = (['SPY', 'QQQ', 'IWM'] as Symbol[]).filter(ticker => ticker === symbol ? event.target.checked : draft.enabled_symbols.includes(ticker));
+              field('enabled_symbols', enabled);
+              if (!enabled.includes(draft.symbol)) field('symbol', enabled[0]);
+            }}/><span><strong>{symbol}</strong><span>{{SPY: 'S&P 500', QQQ: 'Nasdaq-100', IWM: 'Russell 2000'}[symbol]}</span></span>
+        </label>)}
+      </fieldset><div className="panel-note">One shared budget, daily loss limit, and open position across all enabled markets.</div>
+    </section>
     <section className="panel"><div className="panel-head"><h2>Entry trigger</h2><span className="section-meta">Active config v{data.config_version}</span></div>
       <fieldset className="preset-grid"><legend className="sr-only">Entry preset</legend>{presets.map(p => <label key={p.id} className={`preset ${draft.entry_preset === p.id ? 'selected' : ''}`}>
         <input type="radio" name="entry_preset" value={p.id} checked={draft.entry_preset === p.id} onChange={() => field('entry_preset', p.id)}/>
@@ -195,7 +208,7 @@ function Strategy({data, save, busy}: {data: Snapshot; save: (settings: Settings
       {number('max_strike_distance_pct', 'Maximum distance from spot', .01, 10, .01, '%')}{number('max_spread_absolute', 'Maximum absolute spread', .01, .25, .01, '$')}
       {number('max_spread_pct', 'Maximum relative spread', 1, 30, .1, '%')}{number('quote_max_age_seconds', 'Maximum quote age', 1, 60, 1, 'sec')}
       {number('estimated_fee_per_side', 'Estimated fee per side', 0, 5, .01, '$')}
-    </div><div className="panel-note">Strike distance applies on either side of SPY’s price.</div></section></div>
+    </div><div className="panel-note">Strike distance applies on either side of each underlying’s price.</div></section></div>
     <div className="save-bar"><div><strong>{data.position || data.order ? 'Open trade settings stay locked' : 'Changes apply to the next position'}</strong>{(stale || data.pending_settings || dirty) && <p>{stale ? 'Settings changed in another session. Reset edits to load the latest version.' : data.pending_settings ? 'Saved settings are queued for the next position.' : 'You have unsaved edits.'}</p>}</div>
       <div className="save-actions"><button type="button" disabled={!dirty || busy} onClick={() => {setDirty(false); setDraft({...data.pending_settings || data.settings}); setVersion(data.settings_revision);}}>Reset edits</button><button className="primary" disabled={!dirty || busy || stale}>{busy ? 'Sending…' : 'Save settings'}<Check size={16}/></button></div></div>
   </form>;
@@ -240,6 +253,7 @@ function ActivityLog({data}: {data: Snapshot}) {
 function App() {
   const [csrf, setCsrf] = useState<string | null>(null), [initializing, setInitializing] = useState(true);
   const [data, setData] = useState<Snapshot | null>(null), [tab, setTab] = useState('Overview');
+  const [selectedSymbol, setSelectedSymbol] = useState<Symbol>('SPY');
   const [connected, setConnected] = useState(false), [message, setMessage] = useState(''), [busy, setBusy] = useState(false);
   const [tick, setTick] = useState(Date.now()), [pendingId, setPendingId] = useState<string | null>(null);
   const announce = useCallback((v: string) => setMessage(v), []);
@@ -292,9 +306,21 @@ function App() {
     </div><div className="bot-controls">{controls}</div></div>
     {message && <div className="toast" role="status"><Activity size={17}/><span>{message}</span><button className="text-button" onClick={() => setMessage('')}>Dismiss</button></div>}
     {!data ? <section className="panel empty-state"><RefreshCw size={24}/><p>Loading engine state…</p></section> : <>
-      <div className={`status-strip ${data.error || stale || !data.connected ? 'attention' : ''}`}><div><span className={`status-dot ${data.paused || stale || !data.connected ? 'idle' : ''}`}/><strong>{stale ? 'Engine offline' : data.paused ? 'Bot paused' : !data.connected ? 'Waiting for data' : 'Bot running'}</strong><span className="status-description">{data.error || (stale ? 'Check the engine service. Broker exposure may still exist.' : data.paused ? data.pause_reason : !data.connected ? 'Entries blocked while market data reconnects.' : 'Entries enabled. Monitoring exits.')}</span></div><span className="small mono">SPY · 0DTE</span></div>
+      <div className={`status-strip ${data.error || stale || !data.connected ? 'attention' : ''}`}><div><span className={`status-dot ${data.paused || stale || !data.connected ? 'idle' : ''}`}/><strong>{stale ? 'Engine offline' : data.paused ? 'Bot paused' : !data.connected ? 'Waiting for data' : 'Bot running'}</strong><span className="status-description">{data.error || (stale ? 'Check the engine service. Broker exposure may still exist.' : data.paused ? data.pause_reason : !data.connected ? 'Entries blocked while market data reconnects.' : 'Entries enabled. Monitoring exits.')}</span></div><span className="small mono">{data.settings.enabled_symbols.join(' / ')} · 0DTE</span></div>
       {data.feed_quality !== 'real' && <div className="feed-notice"><CircleHelp size={15}/><span>{data.feed_quality === 'unconfigured' ? 'Market data is not configured.' : 'Development feed · Indicative or limited coverage. Paper results cannot validate scalping performance.'}</span></div>}
-      {tab === 'Overview' ? <Overview data={data}/> : tab === 'Strategy' ? <Strategy data={data} busy={busy || pendingId != null} save={async settings => {
+      {tab === 'Overview' ? (() => {
+        const symbol = data.settings.enabled_symbols.includes(selectedSymbol) ? selectedSymbol : data.settings.symbol;
+        const market = data.markets[symbol];
+        return <>
+          <nav className="market-tabs" aria-label="Market charts">{data.settings.enabled_symbols.map(ticker =>
+            <button key={ticker} aria-pressed={ticker === symbol} onClick={() => setSelectedSymbol(ticker)}>{ticker}
+              <span className={data.markets[ticker].market_bar_stale ? 'warning' : ''}>{data.markets[ticker].market_bar_stale ? 'Waiting' : '1 min'}</span>
+            </button>
+          )}</nav>
+          {market.market_error && <p className="market-error">{symbol} · {market.market_error}</p>}
+          <Overview data={{...data, ...market, settings: {...data.settings, symbol}}}/>
+        </>;
+      })() : tab === 'Strategy' ? <Strategy data={data} busy={busy || pendingId != null} save={async settings => {
         setBusy(true); const id = requestId(); try {await request('/api/settings', {method: 'PUT', body: JSON.stringify({id, expected_version: data.settings_revision, settings})}, csrf); setPendingId(id); announce('Settings queued — waiting for engine validation.');} catch(e) {announce((e as Error).message); throw e;} finally {setBusy(false);}
       }}/> : tab === 'Backtests' ? <Backtests data={data} csrf={csrf} announce={announce}/> : <ActivityLog data={data}/>}
     </>}
