@@ -134,14 +134,15 @@ class BiasIndicator:
         ema_vote = 1 if e9 > e20 > e50 else -1 if e9 < e20 < e50 else 0
         vw_long = vw_short = 0
         label = "At VWAP"
-        if vwap is not None and slope is not None:
-            vw_long = 1 if bar.close > vwap and slope > 0 else (
-                -1 if bar.close < vwap or slope < 0 else 0
+        if vwap is not None:
+            rising, falling = slope is not None and slope > 0, slope is not None and slope < 0
+            vw_long = 1 if bar.close > vwap and rising else (
+                -1 if bar.close < vwap or falling else 0
             )
-            vw_short = 1 if bar.close < vwap and slope < 0 else (
-                -1 if bar.close > vwap or slope > 0 else 0
+            vw_short = 1 if bar.close < vwap and falling else (
+                -1 if bar.close > vwap or rising else 0
             )
-            if bar.close != vwap and slope != 0:
+            if bar.close != vwap and slope is not None and slope != 0:
                 label = ("Above" if bar.close > vwap else "Below") + " · " + (
                     "Rising" if slope > 0 else "Falling"
                 )

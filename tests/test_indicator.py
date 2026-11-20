@@ -101,3 +101,16 @@ def test_single_vote_can_produce_weak_bias_without_pivots():
         result = indicator.update(bar)
     assert indicator.highs == []
     assert result.conviction in {0, 1}
+
+
+def test_pine_na_slope_still_allows_price_side_veto_during_warmup():
+    indicator = BiasIndicator(Settings())
+    start = next(series()).timestamp
+    for i, (price, volume) in enumerate([(1, 1), (100, 10000), (99, 1)]):
+        result = indicator.update(Bar(timestamp=start + timedelta(minutes=i), open=price,
+                                      high=price + .1, low=price - .1, close=price, volume=volume))
+    assert result.vwap_slope is None
+    assert result.ema_stack.startswith("Bull")
+    assert result.vwap > 99
+    # Pine v6 na comparisons are false, but close < VWAP is already true: -1 + EMA(+1) = 0.
+    assert result.direction == "flat"
