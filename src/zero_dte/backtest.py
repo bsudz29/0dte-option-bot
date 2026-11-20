@@ -153,14 +153,16 @@ async def run_backtest(path: Path, config: Settings, *, latency_ms: int = 250,
             if bar.available_at != at:
                 raise ValueError(f"Bar events must occur at candle close at line {number}")
             previous = s.last_bar
+            entries = not record.get("warmup", False)
             could_enter = entry_block(s, at) is None
-            await engine.on_bar(bar, at, list(contracts.values()), quotes,
-                                entries=not record.get("warmup", False))
-            signal = qualifying(config, s.bias, bar, previous)
-            if (config.require_alignment and not record.get("warmup", False) and not signal
+            await engine.on_bar(bar, at, list(contracts.values()), quotes, entries=entries)
+            # Rejected bars leave the engine on the previous accepted candle and bias.
+            evaluated = entries and s.last_bar is not previous
+            signal = evaluated and qualifying(config, s.bias, bar, previous)
+            if (evaluated and config.require_alignment and not signal
                 and qualifying(config.model_copy(update={"require_alignment": False}), s.bias, bar, previous)):
                 counts["alignment_blocks"] += 1
-            if signal and not record.get("warmup", False):
+            if signal:
                 counts["signals"] += 1
                 if len(signals) < 200:
                     signals.append({"at": at.isoformat(), "direction": s.bias.direction,
@@ -181,7 +183,8 @@ async def run_backtest(path: Path, config: Settings, *, latency_ms: int = 250,
                 q = quotes.get(s.position.contract.symbol)
                 if not q or not q.fresh(at, config.quote_max_age_seconds):
                     coverage_gaps += 1
-            skips[s.skip_reason] += 1
+            if evaluated:
+                skips[s.skip_reason] += 1
             await engine.manage(quotes, at)
         else:
             raise ValueError(f"Unknown record kind at line {number}: {kind}")

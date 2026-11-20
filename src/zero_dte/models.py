@@ -190,6 +190,7 @@ class FormingCandle(Model):
 
 
 class Bias(Model):
+    session_vwap_samples: int = Field(0, ge=0)
     direction: Literal["long", "short", "flat"] = "flat"
     conviction: int = 0
     trend_level: int = 0
@@ -230,6 +231,7 @@ class Order(Model):
     created_at: datetime
     updated_at: datetime
     reason: str = ""
+    signal_id: str | None = None
 
     @property
     def terminal(self) -> bool:
@@ -249,7 +251,16 @@ class Position(Model):
     last_quote_at: datetime | None = None
 
 
+class EntrySignal(Model):
+    id: str
+    direction: Literal["long", "short"]
+    config_version: int
+    attempts: int = Field(0, ge=0, le=2)
+    retry_pending: bool = False
+
+
 class MarketState(Model):
+    entry_signal: EntrySignal | None = None
     last_bar: Bar | None = None
     bias: Bias = Field(default_factory=Bias)
     previous_qualifying: bool = False

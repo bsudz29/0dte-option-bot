@@ -114,3 +114,80 @@ def test_pine_na_slope_still_allows_price_side_veto_during_warmup():
     assert result.vwap > 99
     # Pine v6 na comparisons are false, but close < VWAP is already true: -1 + EMA(+1) = 0.
     assert result.direction == "flat"
+
+
+@pytest.mark.parametrize("extended_hours", [True, False])
+def test_session_vwap_counter_survives_restore_and_guards_cross_session_slope(extended_hours):
+    from zero_dte.rules import entry_alignment
+
+    settings = Settings(lookback=20, extended_hours=extended_hours)
+    indicator = BiasIndicator(settings)
+    previous_start = datetime.fromisoformat(
+        "2026-11-18T19:00:00-05:00" if extended_hours else "2026-11-18T15:00:00-05:00"
+    )
+    for i in range(60):
+        indicator.update(Bar(timestamp=previous_start+timedelta(minutes=i), open=100,
+                             high=100, low=100, close=100, volume=100))
+    start = datetime.fromisoformat(
+        "2026-11-19T04:00:00-05:00" if extended_hours else "2026-11-19T09:30:00-05:00"
+    )
+    def current_bar(index, volume=100):
+        return Bar(timestamp=start+timedelta(minutes=index), open=200-index,
+                   high=200-index, low=200-index, close=200-index, volume=volume)
+    # Initial zero-volume bars do not append a VWAP sample.
+    first = indicator.update(current_bar(0, volume=0))
+    assert first.session_vwap_samples == 0
+    assert entry_alignment(first, current_bar(0)).checks == {"vwap": False}
+    for i in range(1, 7):
+        bias = indicator.update(current_bar(i))
+        assert bias.session_vwap_samples == i
+        assert entry_alignment(bias, current_bar(i)).status == "warming_up"
+    assert indicator.dump()["session_vwap_samples"] == 6
+    restored = BiasIndicator.restore(settings, indicator.dump())
+    assert restored.session_vwap_samples == 6
+    for i in range(7, 12):
+        original = indicator.update(current_bar(i))
+        bias = restored.update(current_bar(i))
+        assert original == bias
+        assert bias.ready
+        if i < 11:
+            # The raw source calculation still compares with the prior session here.
+            assert bias.vwap_slope > 0
+            assert entry_alignment(bias, current_bar(i)).status == "warming_up"
+        else:
+            assert bias.vwap_slope < 0
+            assert entry_alignment(bias, current_bar(i)).status != "warming_up"
+    # Later zero-volume bars still have a valid cumulative VWAP sample.
+    bias = restored.update(current_bar(12, volume=0))
+    assert bias.session_vwap_samples == 12
+    tomorrow = current_bar(13).model_copy(update={"timestamp": start+timedelta(days=1)})
+    assert restored.update(tomorrow).session_vwap_samples == 1
+
+
+def test_legacy_indicator_snapshot_warms_counter_conservatively():
+    from zero_dte.rules import entry_alignment
+
+    settings = Settings(lookback=20)
+    original = BiasIndicator(settings)
+    bars = list(series(100))
+    for bar in bars[:80]:
+        original.update(bar)
+    legacy = original.dump()
+    del legacy["session_vwap_samples"]
+    restored = BiasIndicator.restore(settings, legacy)
+    assert restored.session_vwap_samples == 0
+    assert restored.current_bias().session_vwap_samples == 0
+    for i, bar in enumerate(bars[80:91], start=1):
+        bias = restored.update(bar)
+        assert bias.session_vwap_samples == i
+        if i < 11:
+            assert entry_alignment(bias, bar).status == "warming_up"
+    assert entry_alignment(bias, bar).status != "warming_up"
+
+
+@pytest.mark.parametrize("lookback,minimum", [(20, 50), (50, 50), (90, 90)])
+def test_readiness_has_a_fifty_bar_floor(lookback, minimum):
+    indicator = BiasIndicator(Settings(lookback=lookback))
+    for i, bar in enumerate(series(minimum), start=1):
+        bias = indicator.update(bar)
+        assert bias.ready is (i >= minimum)

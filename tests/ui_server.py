@@ -97,11 +97,13 @@ async def bias_case(body: dict):
     s.settings.require_alignment = True
     s.last_bar = Bar(timestamp=moment, open=714.9, high=715.2, low=714.8,
                      close=715, volume=100000)
-    s.bias = Bias(direction="long", conviction=3, trend_level=2, momentum_long=2,
+    s.bias = Bias(session_vwap_samples=11, direction="long", conviction=3, trend_level=2, momentum_long=2,
                   ready=True, vwap=714, vwap_slope=.1, ema9=715, ema20=714,
                   ema50=713, ema_stack="Bull 9>20>50", vwap_label="Above · Rising",
                   momentum_label="Strong Long", regression_span=1,
                   structure_direction="long", last_pivot_low=714, last_pivot_high=716)
+    if name == "vwap_warming":
+        s.bias.session_vwap_samples = 10
     if name in {"conflict", "stale"}:
         s.bias.vwap, s.bias.vwap_slope = 723.78, -.006
         s.bias.ema9, s.bias.ema20, s.bias.ema50 = 714.297, 714.303, 714.642

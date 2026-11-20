@@ -7,6 +7,7 @@ import os
 import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
+from time import monotonic
 
 import httpx
 
@@ -15,6 +16,7 @@ from .indicator import BiasIndicator
 from .models import (
     Bar,
     Contract,
+    EntrySignal,
     FormingCandle,
     MarketState,
     Order,
@@ -51,8 +53,9 @@ class Engine:
         self.state.connected = False
         self.state.live_quote = None
         self.state.forming_candle = None
-        if self.indicator.bars:
-            self.state.bias = self.indicator.current_bias()
+        for symbol, indicator in self.indicators.items():
+            if indicator.bars:
+                self.market(symbol).bias = indicator.current_bias()
         if self.state.entry_policy_version == 0:
             self.state.entry_policy_version = 1
             self.state.config_version += 1
@@ -128,6 +131,7 @@ class Engine:
             s.day_start_realized = s.realized
             for market in [s, *s.markets.values()]:
                 market.previous_qualifying = False
+                market.entry_signal = None
             if s.halted_date and s.halted_date != day:
                 s.halted_date = None
                 # Manual pause and unresolved positions survive session changes.
@@ -140,11 +144,18 @@ class Engine:
         if s.order:
             observed = await self.broker.lookup(s.order.client_id)
             if observed:
-                observed.reason = s.order.reason
+                observed.reason, observed.signal_id = s.order.reason, s.order.signal_id
                 s.order = observed
                 self.apply_order(observed)
             elif s.order.status == "intent":
-                # Reuse the persisted client ID after crash-before-submit.
+                if s.order.side == "buy":
+                    # A process may have stopped during POST. Absence from one lookup
+                    # does not prove that the broker never accepted this client ID.
+                    s.order.status = "unknown"
+                    s.paused = True
+                    s.pause_reason = "Unresolved entry intent; broker reconciliation required"
+                    self.persist()
+                    raise RuntimeError(s.pause_reason)
                 await self.submit_intent()
             else:
                 raise RuntimeError("Order outcome unknown; entries blocked pending broker reconciliation")
@@ -198,8 +209,21 @@ class Engine:
             return
         if order.terminal:
             self.store.event("order_terminal", order.model_dump(mode="json"))
-            if order.status == "rejected":
-                s.skip_reason = "Broker rejected order; check paper account permissions and buying power"
+            if order.side == "buy":
+                market = self.market(s.order_contract.underlying) if s.order_contract else None
+                signal = market.entry_signal if market else None
+                if order.status == "rejected":
+                    s.paused, s.pause_reason = True, "Order rejected by broker; operator review required"
+                    s.reconciled = False
+                    if market:
+                        market.skip_reason = s.pause_reason
+                        market.previous_qualifying = True
+                        if signal:
+                            signal.retry_pending = False
+                elif (order.status in {"canceled", "expired"} and order.filled_qty == 0
+                      and signal and signal.id == order.signal_id and signal.attempts < 2):
+                    signal.retry_pending = True
+                    market.previous_qualifying = False
             s.order, s.order_contract = None, None
             self.persist()
 
@@ -210,22 +234,25 @@ class Engine:
             return
         try:
             result = await self.broker.submit(order)
-            result.reason = order.reason
+            result.reason, result.signal_id = order.reason, order.signal_id
             s.order = result
             self.apply_order(result)
         except httpx.HTTPStatusError as error:
-            # Duplicate client IDs may surface as 422 after a response was lost.
+            # A failed lookup (or a crash during it) cannot prove the POST failed.
+            order.status = "unknown"
+            s.reconciled = False
+            self.persist()
             found = await self.broker.lookup(order.client_id)
             if found:
-                found.reason = order.reason
+                found.reason, found.signal_id = order.reason, order.signal_id
                 s.order = found
                 self.apply_order(found)
-            elif 400 <= error.response.status_code < 500 and error.response.status_code != 429:
+            elif (400 <= error.response.status_code < 500
+                  and error.response.status_code not in {408, 409, 422, 429}):
                 order.status = "rejected"
                 self.apply_order(order)
             else:
-                order.status = "unknown"
-                s.reconciled = False
+                # A timeout or duplicate-client-ID response may precede lookup visibility.
                 raise
         except (httpx.TransportError, TimeoutError):
             order.status = "unknown"
@@ -234,11 +261,19 @@ class Engine:
         finally:
             self.persist()
 
-    async def place(self, contract: Contract, side: str, price: float, at: datetime, reason: str):
+    async def place(self, contract: Contract, side: str, price: float, at: datetime, reason: str,
+                    *, signal_id: str | None = None):
         s = self.state
         if s.order:
             raise RuntimeError("Cannot place another order while an order is unresolved")
+        if side == "buy" and signal_id is not None:
+            signal = self.market(contract.underlying).entry_signal
+            if signal is None or signal.id != signal_id or signal.attempts >= 2:
+                raise ValueError("Entry signal has changed or exhausted its attempt budget")
+            signal.attempts += 1
+            signal.retry_pending = False
         s.order = Order(
+            signal_id=signal_id,
             client_id=f"zdt-{uuid.uuid4().hex[:28]}", symbol=contract.symbol, side=side,
             limit_price=tick_price(price, contract.tick, buy=side == "buy"),
             created_at=at, updated_at=at, reason=reason,
@@ -257,7 +292,7 @@ class Engine:
             s.reconciled = False
             s.error = "Broker order not yet found; outcome unresolved"
             return
-        order.reason = s.order.reason
+        order.reason, order.signal_id = s.order.reason, s.order.signal_id
         s.order = order
         self.apply_order(order)
         if not s.order:
@@ -288,6 +323,7 @@ class Engine:
         for symbol in set(self.indicators) | set(new.enabled_symbols):
             market = self.market(symbol)
             market.previous_qualifying = False
+            market.entry_signal = None
             if reset:
                 self.indicators[symbol] = BiasIndicator(new)
                 market.last_bar, market.bars = None, []
@@ -343,6 +379,8 @@ class Engine:
         s = self.state
         if bar.symbol not in s.settings.enabled_symbols:
             return
+        if entries:
+            self.roll_session(at)
         market = self.market(bar.symbol)
         if bar.available_at > at or (market.last_bar and bar.timestamp <= market.last_bar.timestamp):
             return
@@ -360,8 +398,17 @@ class Engine:
         alignment = entry_alignment(market.bias, bar)
         signal = qualifying(s.settings, market.bias, bar, previous)
         was_qualifying = market.previous_qualifying and market.previous_direction == market.bias.direction
-        market.previous_qualifying = signal
-        market.previous_direction = market.bias.direction
+        if local.date().isoformat() == s.session_date:
+            if not signal:
+                market.entry_signal = None
+            elif (market.entry_signal is None or market.entry_signal.direction != market.bias.direction
+                  or market.entry_signal.config_version != s.config_version):
+                market.entry_signal = EntrySignal(
+                    id=f"{bar.symbol}:{market.bias.direction}:{s.config_version}:{bar.timestamp.isoformat()}",
+                    direction=market.bias.direction, config_version=s.config_version,
+                )
+            market.previous_qualifying = signal
+            market.previous_direction = market.bias.direction
         self.store.record("bar", {**bar.model_dump(mode="json"),
                                   "bias": market.bias.model_dump(mode="json"),
                                   "entry_alignment": alignment.model_dump(mode="json"),
@@ -369,7 +416,6 @@ class Engine:
                                   "config_version": s.config_version, "warmup": not entries})
         if not entries:
             return
-        self.roll_session(at)
         if (at - bar.available_at).total_seconds() > 30:
             market.skip_reason = "Delayed candle; recording only"
             return
@@ -380,8 +426,13 @@ class Engine:
         if s.settings.require_alignment and alignment.status != "aligned":
             market.skip_reason = "Alignment filter: " + "; ".join(alignment.reasons)
             return
-        if not signal or was_qualifying:
+        entry_signal = market.entry_signal
+        if (not signal or entry_signal is None
+            or (was_qualifying and not entry_signal.retry_pending)):
             market.skip_reason = "Waiting for a new qualifying signal"
+            return
+        if entry_signal.attempts >= 2:
+            market.skip_reason = "Entry attempt limit reached for this signal"
             return
         contracts = [contract for contract in contracts if contract.underlying == bar.symbol]
         if not contracts:
@@ -416,8 +467,22 @@ class Engine:
         if account["buying_power"] < quote.ask * 100 + 2 * s.settings.estimated_fee_per_side:
             market.skip_reason = "Broker options buying power is insufficient"
             return
+        if quote_loader is not None:
+            # The live account request can cross the cutoff or outlast a quote or bar.
+            at = now_utc()
+            blocked = entry_block(s, at, allow_indicative=self.allow_indicative)
+            if blocked:
+                market.skip_reason = blocked
+                return
+            if not 0 <= (at - bar.available_at).total_seconds() <= 30:
+                market.skip_reason = "Delayed candle; recording only"
+                return
+            if not quote.fresh(at, s.settings.quote_max_age_seconds):
+                market.skip_reason = "Option quote expired before submission"
+                return
         market.skip_reason = "Entry submitted"
-        await self.place(contract, "buy", quote.ask, at, f"{s.settings.entry_preset}: {market.bias.direction}")
+        await self.place(contract, "buy", quote.ask, at,
+                         f"{s.settings.entry_preset}: {market.bias.direction}", signal_id=entry_signal.id)
 
     async def manage(self, quotes: dict[str, Quote], at: datetime):
         s = self.state
@@ -471,6 +536,7 @@ async def run_engine(store: Store, broker: Broker, provider, stop: asyncio.Event
     polls: dict[Symbol, MarketPoll] = {}
     last_reconcile = now_utc() - timedelta(days=1)
     shutdown_deadline = None
+    last_prune_mono = monotonic()
     engine.persist()
 
     async def read_quotes(symbols):
@@ -620,8 +686,10 @@ async def run_engine(store: Store, broker: Broker, provider, stop: asyncio.Event
             engine.persist()
             log.error(s.error)
             break
-        if at.minute % 15 == 0:
+        now_mono = monotonic()
+        if now_mono - last_prune_mono >= 900:
             store.prune()
+            last_prune_mono = now_mono
         await asyncio.sleep(1)
     tasks = [task for poll in polls.values()
              for task in (poll.bars_task, poll.contracts_task, poll.live_task) if task]

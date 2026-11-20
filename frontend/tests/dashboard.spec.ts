@@ -50,6 +50,9 @@ test('conflicting original bias is blocked, aligned bias passes, and stale data 
   await page.request.post('/__test/bias-case', {data: {case: 'aligned'}});
   await expect(panel.getByText('Aligned Long bias', {exact: true})).toBeVisible({timeout: 10000});
   await expect(panel.getByText('Pass', {exact: true})).toHaveCount(4);
+  await page.request.post('/__test/bias-case', {data: {case: 'vwap_warming'}});
+  await expect(panel.getByText('Checking alignment', {exact: true})).toBeVisible({timeout: 10000});
+  await expect(panel.getByText('Warming up session VWAP (insufficient same-session samples for slope)', {exact: true})).toBeVisible();
   await page.request.post('/__test/bias-case', {data: {case: 'stale'}});
   await expect(panel.getByText('No fresh signal', {exact: true})).toBeVisible({timeout: 10000});
   await expect(panel.getByText('Stale candle', {exact: true})).toBeVisible();

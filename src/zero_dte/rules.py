@@ -53,6 +53,10 @@ def session_times(at: datetime, config: Settings) -> tuple[datetime, datetime, d
 
 def entry_alignment(bias: Bias, bar: Bar | None) -> EntryAlignment:
     """Independent execution filter; never rewrites the original Pine conviction score."""
+    if bias.session_vwap_samples < 11:
+        return EntryAlignment(checks={"vwap": False}, reasons=[
+            "Warming up session VWAP (insufficient same-session samples for slope)",
+        ])
     if not bias.ready or bar is None or any(value is None for value in (
         bias.vwap, bias.vwap_slope, bias.ema9, bias.ema20, bias.ema50, bias.regression_span,
     )):

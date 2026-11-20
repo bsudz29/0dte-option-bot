@@ -53,6 +53,40 @@ async def test_forming_candle_is_rejected(tmp_path, at):
                                                     "bar": bar.model_dump(mode="json")}]), Settings())
 
 
+async def test_filtered_bars_cannot_report_signals_from_prior_session(tmp_path, at):
+    from zero_dte.models import Bar
+    from zero_dte.rules import ET
+
+    settings = Settings(extended_hours=False, lookback=20, entry_preset="confirmed_transition")
+    start = at.astimezone(ET).replace(hour=10, minute=0)
+    rows = []
+    # A rising sequence of confirmed pivots reaches an aligned long on the final bar.
+    for i in range(54):
+        close = 714 + i * .005 + math.sin(i / 4) * .08
+        bar = Bar(timestamp=start + timedelta(minutes=i), open=close-.07, high=close+.01,
+                  low=close-.08, close=close, volume=100000)
+        rows.append({"kind": "bar", "at": bar.available_at.isoformat(),
+                     "bar": bar.model_dump(mode="json"), "warmup": i < 53})
+    signal_time = bar.available_at.isoformat()
+    # Both premarket candles are filtered. Comparing their prices with yesterday's
+    # ready bias would invent a second aligned signal and an alignment failure.
+    tomorrow = start + timedelta(days=1)
+    for hour, minute, price, interpolated in [(4, 0, close, False), (4, 1, 700, False),
+                                               (10, 0, close, True)]:
+        ignored = Bar(timestamp=tomorrow.replace(hour=hour, minute=minute), open=price,
+                      high=price, low=price, close=price, volume=0, interpolated=interpolated)
+        rows.append({"kind": "bar", "at": ignored.available_at.isoformat(),
+                     "bar": ignored.model_dump(mode="json")})
+
+    report = await run_backtest(write_dataset(tmp_path, rows), settings)
+    assert report["signals"] == 1
+    assert report["signal_examples"] == [{"at": signal_time, "direction": "long", "conviction": 4}]
+    assert report["alignment_blocks"] == 0
+    assert report["coverage"]["bars"] == len(rows)
+    # The in-window interpolated candle cannot introduce another missing-contract gap.
+    assert report["coverage"]["gaps"] == 1
+
+
 async def test_quote_requires_metadata_and_real_coverage(tmp_path, at, contract, quote):
     q = {"kind": "quote", "at": at.isoformat(), "quote": quote.model_dump(mode="json")}
     with pytest.raises(ValueError, match="precedes contract"):

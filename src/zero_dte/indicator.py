@@ -30,6 +30,7 @@ class BiasIndicator:
         self.highs: list[float] = []
         self.lows: list[float] = []
         self.seen = 0
+        self.session_vwap_samples = 0
 
     def dump(self) -> dict:
         return {
@@ -37,6 +38,7 @@ class BiasIndicator:
             "vwaps": list(self.vwaps), "ema": self.ema, "tr_seed": self.tr_seed,
             "atr": self.atr, "pv": self.pv, "vol": self.vol, "session": self.session,
             "highs": self.highs, "lows": self.lows, "seen": self.seen,
+            "session_vwap_samples": self.session_vwap_samples,
         }
 
     @classmethod
@@ -45,7 +47,7 @@ class BiasIndicator:
         result.bars.extend(Bar.model_validate(b) for b in data.get("bars", []))
         result.vwaps.extend(data.get("vwaps", []))
         result.ema = {int(k): v for k, v in data.get("ema", {}).items()}
-        for key in ("tr_seed", "atr", "pv", "vol", "session", "highs", "lows", "seen"):
+        for key in ("tr_seed", "atr", "pv", "vol", "session", "highs", "lows", "seen", "session_vwap_samples"):
             if key in data:
                 setattr(result, key, data[key])
         return result
@@ -76,11 +78,13 @@ class BiasIndicator:
         session = (local - timedelta(hours=boundary)).date().isoformat()
         if session != self.session:
             self.session, self.pv, self.vol = session, 0, 0
+            self.session_vwap_samples = 0
         self.pv += (bar.high + bar.low + bar.close) / 3 * bar.volume
         self.vol += bar.volume
         vwap = self.pv / self.vol if self.vol else None
         if vwap is not None:
             self.vwaps.append(vwap)
+            self.session_vwap_samples += 1
         self.bars.append(bar)
         self.seen += 1
         bars = list(self.bars)
@@ -166,6 +170,7 @@ class BiasIndicator:
             "short" if final_short > final_long and final_short > 0 else "flat"
         )
         return Bias(
+            session_vwap_samples=self.session_vwap_samples,
             direction=direction, conviction=max(final_long, final_short) if direction != "flat" else 0,
             trend_level=trend, momentum_long=bull, momentum_short=bear,
             vwap=vwap, vwap_slope=slope, ema9=e9, ema20=e20, ema50=e50,
@@ -178,5 +183,5 @@ class BiasIndicator:
             ), vwap_label=label,
             momentum_label="Strong Long" if bull == 2 else "Moderate Long" if bull == 1 else (
                 "Strong Short" if bear == 2 else "Moderate Short" if bear == 1 else "Weak / Mixed"
-            ), ready=self.seen >= max(n, 20) and self.atr is not None and vwap is not None,
+            ), ready=self.seen >= max(n, 50) and self.atr is not None and vwap is not None,
         )

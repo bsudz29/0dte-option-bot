@@ -42,9 +42,14 @@ not direct state writes, and an open position retains its entry configuration.
 - Entries also require VWAP/EMA alignment, a matching signed regression slope, and
   confirmed pivot structure that price has not broken. Calls require bullish alignment;
   puts require bearish alignment. The original Pine score remains available separately.
+- Readiness requires at least the greater of 50 bars and the trend lookback. Alignment
+  also waits for 11 valid current-session VWAP samples; this counter survives restarts.
 - Initial stop 15%; trail activates at +15%, follows highest bid by 10%; maximum hold 10 min.
 - No daily trade-count cap by default; the daily loss trigger can halt entries.
 - Five-minute default cooldown. No same-signal duplicate entries.
+- A confirmed canceled or expired, unfilled buy can retry once on a later qualifying
+  completed candle. Its two-attempt budget is saved before submission. A rejected buy
+  pauses entries for operator review and an explicit Resume after reconciliation.
 - Nearest qualifying strike within 5% of the underlying; spread <= $0.05 and <= 10% of midpoint.
 - Liquidity checks require positive, fresh, noncrossed bid/ask and at least one contract
   at each side. No delta filter: Alpaca's 0DTE Greeks can be absent.

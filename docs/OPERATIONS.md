@@ -101,6 +101,28 @@ At the next calendar session a daily halt expires, but operator resume is still 
 Normal user pauses persist. Quote timestamps and engine heartbeat are separate; a
 connected UI does not imply fresh market data.
 
+Entry attempts use a per-market signal identity made from the first qualifying
+completed candle, direction, and configuration version. The initial attempt and one
+retry share that identity across subsequent candles and restarts. The attempt counter
+and order intent are committed together before broker submission. Only a confirmed
+unfilled cancellation or expiration can rearm the matching signal. Unknown orders
+retain their original client ID for reconciliation. A rejected buy sets a persistent
+operator pause. Reconciliation alone does not resume entries.
+If a restart finds a saved buy intent that the broker cannot yet identify, the
+engine preserves its client ID, marks the outcome unknown, and pauses for broker
+reconciliation. It cannot safely infer from one missing lookup that submission
+never happened. Existing sell intents can continue managing recorded exposure.
+
+VWAP sample counts reset at the indicator's session boundary and advance only when
+a VWAP value is appended. They are included in each market's indicator dump and
+restore data, and exposed in Bias. With alignment enabled, entries wait for 11
+same-session samples. Older snapshots without this metadata start at zero and warm
+the guard conservatively as new samples arrive. The 50-bar minimum readiness policy
+also applies when a smaller trend lookback is selected. Existing position exits
+continue to use their recorded settings.
+
+Recording retention is checked once per 900 seconds of monotonic elapsed time.
+
 For incidents: pause entries, inspect the paper broker directly, reconcile exposure,
 and use Flatten & pause. If data/broker access is unavailable, close positions in the
 broker UI and review the resulting ledger mismatch before re-enabling the engine.

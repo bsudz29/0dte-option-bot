@@ -29,6 +29,7 @@ export type SpotQuote = {symbol: Symbol; price: number; timestamp: string; sourc
 export type FormingCandle = {timestamp: string; open: number; high: number; low: number;
   close: number; updated_at: string; observations: number; origin: 'sampled_trades'};
 export type Bias = {
+  session_vwap_samples: number;
   direction: 'long' | 'short' | 'flat'; conviction: number; trend_level: number;
   momentum_label: string; vwap_label: string; ema_stack: string; ready: boolean;
   strength_ratio: number; ema9: number | null; ema20: number | null;

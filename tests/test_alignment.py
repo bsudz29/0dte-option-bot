@@ -13,7 +13,7 @@ from zero_dte.storage import Store
 
 def bias_for(direction="long", conviction=4):
     long = direction == "long"
-    return Bias(direction=direction, conviction=conviction, ready=True, trend_level=2,
+    return Bias(session_vwap_samples=11, direction=direction, conviction=conviction, ready=True, trend_level=2,
                 momentum_long=2 if long else 0, momentum_short=0 if long else 2,
                 vwap=714 if long else 716, vwap_slope=.1 if long else -.1,
                 ema9=715 if long else 713, ema20=714, ema50=713 if long else 715,
@@ -194,3 +194,28 @@ async def test_entry_after_fifty_fills_reaches_broker_with_unlimited_count(tmp_p
     restored = Engine(store, broker)
     assert restored.state.entries_today == 51
     assert restored.state.settings.max_entries_per_day is None
+
+
+@pytest.mark.parametrize("samples", [0, 1, 10, 11])
+def test_session_vwap_guard_is_identical_in_rules_and_dashboard(tmp_path, at, samples):
+    from fastapi.testclient import TestClient
+
+    from zero_dte.api import create_app
+
+    app = create_app(tmp_path, password="test-password-for-vwap")
+    state, _ = app.state.store.load()
+    prior, bar = bars(at)
+    bias = bias_for().model_copy(update={"session_vwap_samples": samples})
+    state.bias, state.last_bar = bias, bar
+    app.state.store.save(state, {})
+    expected = entry_alignment(bias, bar)
+    assert qualifying(state.settings, bias, bar, prior) is (samples >= 11)
+    with TestClient(app) as client:
+        client.post("/api/login", json={"password": "test-password-for-vwap"}).raise_for_status()
+        status = client.get("/api/status").json()
+    assert status["bias"]["session_vwap_samples"] == samples
+    assert status["entry_alignment"] == expected.model_dump(mode="json")
+    if samples < 11:
+        assert expected.status == "warming_up"
+        assert expected.checks["vwap"] is False
+        assert "same-session samples" in expected.reasons[0]

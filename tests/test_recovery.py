@@ -182,3 +182,50 @@ async def test_range_change_refreshes_discovery_and_discards_inflight_old_scan(t
     assert all(c['strike']==740 for r in scans_saved for c in r['contracts'])
     assert engine.state.settings.max_strike_distance_pct == 5
     assert not broker.orders
+
+
+async def test_pruning_uses_monotonic_time_across_wall_clock_changes(tmp_path, at, monkeypatch):
+    import zero_dte.engine as module
+
+    store, broker, stop = Store(tmp_path), ReplayBroker(), asyncio.Event()
+    ticks = iter([899, 900, 900, 1799, 1800])
+    clock = {"mono": 0.0, "wall": at}
+    pruned = []
+    monkeypatch.setattr(module, "monotonic", lambda: clock["mono"])
+    monkeypatch.setattr(module, "now_utc", lambda: clock["wall"])
+    monkeypatch.setattr(store, "prune", lambda: pruned.append(clock["mono"]))
+    class Data:
+        name, quality = "prune fixture", "real"
+        async def bars(self, *_):
+            return []
+        async def quotes(self, *_):
+            return {}
+    original_sleep = asyncio.sleep
+    async def advance(_):
+        try:
+            clock["mono"] = next(ticks)
+        except StopIteration:
+            stop.set()
+        # The wall clock repeatedly moves backward; pruning follows elapsed time.
+        clock["wall"] -= timedelta(hours=1)
+        await original_sleep(.001)
+    monkeypatch.setattr(module.asyncio, "sleep", advance)
+    await asyncio.wait_for(run_engine(store, broker, Data(), stop), 3)
+    assert pruned == [900, 1800]
+
+
+async def test_all_markets_restore_their_own_vwap_sample_counts(tmp_path, at):
+    from zero_dte.models import Bar
+
+    engine = Engine(Store(tmp_path), ReplayBroker())
+    engine.state.settings = Settings(enabled_symbols=["SPY", "QQQ", "IWM"])
+    for symbol, count in [("SPY", 12), ("QQQ", 13), ("IWM", 14)]:
+        for i in range(count):
+            bar = Bar(symbol=symbol, timestamp=at+timedelta(minutes=i),
+                      open=100, high=101, low=99, close=100, volume=100)
+            await engine.on_bar(bar, bar.available_at, [], {}, entries=False)
+    engine.persist()
+    restored = Engine(engine.store, engine.broker)
+    for symbol, count in [("SPY", 12), ("QQQ", 13), ("IWM", 14)]:
+        assert restored.indicator_for(symbol).session_vwap_samples == count
+        assert restored.market(symbol).bias.session_vwap_samples == count
