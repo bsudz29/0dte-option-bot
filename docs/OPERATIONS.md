@@ -133,3 +133,10 @@ adapters use the active setting; no fixed 2% discovery cutoff remains. The engin
 refreshes discovery after a range change and discards in-flight scans for an obsolete
 range. A wider universe can increase quote-request latency; per-contract freshness
 checks still reject stale quotes. Restarting preserves the saved range.
+
+Daily entry counts remain visible for reporting. `max_entries_per_day: null` means
+unlimited daily entries and is the default. Legacy numeric caps are still understood
+for saved configurations and replay comparisons. The operator's active paper settings
+use the unlimited value; the daily loss trigger remains active and its halt persists
+through restart. Cooldown, session hours, signal checks, premium/spread filters, and
+one-position-at-a-time restrictions continue to apply.

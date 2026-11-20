@@ -113,7 +113,7 @@ def entry_block(state: EngineState, at: datetime, *, allow_indicative: bool = Fa
     window = session_times(at, c)
     if window is None or not window[0] <= at.astimezone(ET) < window[1]:
         return "Outside entry window"
-    if state.entries_today >= c.max_entries_per_day:
+    if c.max_entries_per_day is not None and state.entries_today >= c.max_entries_per_day:
         return "Daily entry count reached"
     if state.last_entry_at and at < state.last_entry_at + timedelta(minutes=c.cooldown_minutes):
         return "Entry cooldown"

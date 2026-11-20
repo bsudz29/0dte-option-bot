@@ -49,7 +49,7 @@ class Settings(Model):
     entry_end: str = "15:00"
     flatten_time: str = "15:15"
     cooldown_minutes: int = Field(5, ge=0, le=60)
-    max_entries_per_day: int = Field(5, ge=1, le=50)
+    max_entries_per_day: int | None = Field(None, ge=1, le=50)
     max_strike_distance_pct: float = Field(5, gt=0, le=MAX_STRIKE_DISTANCE_PCT)
     max_spread_absolute: float = Field(0.05, gt=0, le=0.25)
     max_spread_pct: float = Field(10, gt=0, le=30)

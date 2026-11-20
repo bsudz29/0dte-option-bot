@@ -15,7 +15,7 @@ export type Settings = {
   entry_end: string;
   flatten_time: string;
   cooldown_minutes: number;
-  max_entries_per_day: number;
+  max_entries_per_day: number | null;
   max_strike_distance_pct: number;
   max_spread_absolute: number;
   max_spread_pct: number;

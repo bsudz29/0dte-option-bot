@@ -142,7 +142,7 @@ function Metrics({data}: {data: Snapshot}) {
     {label: 'Paper equity', value: dollars(data.equity), detail: 'Starting budget $200.00', icon: <BarChart3 size={16}/>},
     {label: 'Session P&L', value: dollars(data.day_pnl), detail: `Daily loss trigger ${dollars(data.settings.daily_loss_limit)}`, icon: <TrendingUp size={16}/>},
     {label: 'Open exposure', value: data.position ? '1 contract' : 'Flat', detail: data.position ? data.position.contract.kind.toUpperCase() : 'No open position', icon: <Layers3 size={16}/>},
-    {label: 'Entries today', value: `${data.entries_today} / ${data.settings.max_entries_per_day}`, detail: `Max premium ${dollars(data.settings.max_premium)}`, icon: <ShieldCheck size={16}/>},
+    {label: 'Entries today', value: `${data.entries_today}${data.settings.max_entries_per_day == null ? '' : ` / ${data.settings.max_entries_per_day}`}`, detail: data.settings.max_entries_per_day == null ? 'No daily trade-count limit' : `Max premium ${dollars(data.settings.max_premium)}`, icon: <ShieldCheck size={16}/>},
   ];
   return <div className="metrics">{metrics.map((m, i) => <section className="metric" key={m.label}>
     <div className="metric-label">{m.label}{m.icon}</div><div className={`metric-value mono ${i === 1 && data.day_pnl < 0 ? 'negative' : ''}`}>{m.value}</div>
@@ -232,8 +232,8 @@ function Strategy({data, save, busy}: {data: Snapshot; save: (settings: Settings
       <div className="alignment-setting"><label className="check-field"><input type="checkbox" checked={draft.require_alignment} onChange={e => field('require_alignment', e.target.checked)}/>Require aligned trend, VWAP, and EMAs</label><p>Calls require rising regression, bullish VWAP and EMA alignment, and unbroken bullish pivots. Puts require the reverse. Turn off only to compare the original signal rules.</p></div>
     </section><div className="settings-grid"><section className="panel"><div className="panel-head"><h2>Position & daily risk</h2><ShieldCheck size={17}/></div><div className="fields">
       {number('max_premium', 'Maximum position premium', 1, 200, .01, '$')}{number('daily_loss_limit', 'Daily loss trigger', 1, 200, .01, '$')}
-      {number('max_entries_per_day', 'Maximum entries per day', 1, 50)}{number('cooldown_minutes', 'Entry cooldown', 0, 60, 1, 'min')}
-    </div><div className="panel-note">One contract at a time · Fixed $200 starting budget</div></section>
+      {number('cooldown_minutes', 'Entry cooldown', 0, 60, 1, 'min')}
+    </div><div className="panel-note">One contract at a time · {draft.max_entries_per_day == null ? "Unlimited daily entries" : `${draft.max_entries_per_day} daily entries`} · Daily loss trigger applies</div></section>
     <section className="panel"><div className="panel-head"><h2>Trailing exit</h2><TrendingUp size={17}/></div><div className="fields">
       {number('initial_stop_pct', 'Initial stop below entry', 1, 80, .1, '%')}{number('trailing_activation_pct', 'Profit to activate trail', 1, 200, .1, '%')}
       {number('trailing_distance_pct', 'Distance below highest bid', 1, 50, .1, '%')}{number('max_hold_minutes', 'Maximum holding time', 1, 60, 1, 'min')}

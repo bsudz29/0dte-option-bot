@@ -125,3 +125,26 @@ def test_distance_validation_supports_ten_percent_but_bounds_the_search():
     for invalid in [0, -1, 10.01, float('nan'), float('inf')]:
         with pytest.raises(ValidationError):
             Settings(max_strike_distance_pct=invalid)
+
+
+@pytest.mark.parametrize('entries', [50, 500])
+def test_unlimited_count_does_not_block_but_loss_and_cooldown_still_do(at, entries):
+    state = EngineState(settings=Settings(max_entries_per_day=None), paused=False,
+        reconciled=True, connected=True, feed_quality='real', entries_today=entries)
+    assert entry_block(state, at) is None
+    state.last_entry_at = at
+    assert entry_block(state, at) == 'Entry cooldown'
+    state.last_entry_at = None
+    state.realized = -20
+    assert entry_block(state, at) == 'Daily loss limit'
+    state.realized = 0
+    state.settings.max_entries_per_day = 5
+    assert entry_block(state, at) == 'Daily entry count reached'
+
+
+def test_daily_count_defaults_to_unlimited_and_old_caps_still_load():
+    assert Settings().max_entries_per_day is None
+    assert Settings(max_entries_per_day=50).max_entries_per_day == 50
+    for invalid in [-1, 0, 51]:
+        with pytest.raises(ValidationError):
+            Settings(max_entries_per_day=invalid)

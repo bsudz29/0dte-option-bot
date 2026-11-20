@@ -101,3 +101,15 @@ def test_wider_range_can_be_saved_without_loosening_other_limits(client):
     body['id'] = str(uuid.uuid4())
     body['settings']['max_strike_distance_pct'] = 10.01
     assert client.put('/api/settings', json=body, headers=headers).status_code == 422
+
+
+def test_unlimited_daily_count_is_accepted_and_loss_limit_is_retained(client):
+    headers = login(client)
+    settings = Settings(max_entries_per_day=None).model_dump()
+    response = client.put('/api/settings', headers=headers, json={
+        'id': str(uuid.uuid4()), 'expected_version': 1, 'settings': settings})
+    assert response.status_code == 202
+    import json
+    saved = json.loads(client.app.state.store.queued()[0]['payload'])['settings']
+    assert saved['max_entries_per_day'] is None
+    assert saved['daily_loss_limit'] == 20

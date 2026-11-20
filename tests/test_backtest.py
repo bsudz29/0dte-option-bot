@@ -64,7 +64,8 @@ async def test_quote_requires_metadata_and_real_coverage(tmp_path, at, contract,
     assert result["pnl"] is None  # one quote with no indicator history cannot establish performance
 
 
-async def test_complete_replay_obeys_latency_budget_entry_limit_and_fees(tmp_path, at, contract, quote):
+@pytest.mark.parametrize('daily_cap', [5, None])
+async def test_complete_replay_obeys_latency_budget_entry_limit_and_fees(tmp_path, at, contract, quote, daily_cap):
     from zero_dte.models import Bar
 
     start = at.replace(hour=13)
@@ -84,9 +85,12 @@ async def test_complete_replay_obeys_latency_budget_entry_limit_and_fees(tmp_pat
             records.append({"kind": "quote", "at": q.timestamp.isoformat(),
                             "quote": q.model_dump(mode="json")})
     records.sort(key=lambda r: r["at"])
-    result = await run_backtest(write_dataset(tmp_path, records), Settings())
-    assert result["trade_count"] == 5
-    assert result["pnl"] == pytest.approx(-5.30)
+    result = await run_backtest(write_dataset(tmp_path, records), Settings(max_entries_per_day=daily_cap))
+    if daily_cap is None:
+        assert result["trade_count"] > 5
+    else:
+        assert result["trade_count"] == 5
+    assert result["pnl"] == pytest.approx(-1.06*result["trade_count"])
     assert result["expectancy"] == pytest.approx(-1.06)
     assert all(".500000" in t["entry_time"] for t in result["trades"])
     assert all(t["entry_price"] * 100 <= 60 for t in result["trades"])

@@ -6,12 +6,15 @@ async function signIn(page: Page) {
   await page.getByRole('button', {name: 'Open trading desk'}).click();
   await expect(page.getByRole('heading', {name: 'Trading overview'})).toBeVisible();
   await expect(page.getByText('Desk connected')).toBeVisible();
+  await expect(page.getByText('No daily trade-count limit', {exact: true})).toBeVisible();
 }
 
 test('sign in, navigation, saved settings, acknowledgments, and sign out', async ({page}) => {
   const errors: string[] = []; page.on('pageerror', e => errors.push(e.message));
   await signIn(page);
   await page.getByRole('button', {name: 'Strategy', exact: true}).click();
+  await expect(page.getByLabel('Maximum entries per day')).toHaveCount(0);
+  await expect(page.getByText('One contract at a time · Unlimited daily entries · Daily loss trigger applies')).toBeVisible();
   await page.getByRole('radio', {name: 'Probable + breakout'}).check();
   await expect(page.getByLabel('Require aligned trend, VWAP, and EMAs')).toBeChecked();
   await page.getByLabel('Distance below highest bid').fill('8');

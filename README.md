@@ -43,7 +43,8 @@ not direct state writes, and an open position retains its entry configuration.
   confirmed pivot structure that price has not broken. Calls require bullish alignment;
   puts require bearish alignment. The original Pine score remains available separately.
 - Initial stop 15%; trail activates at +15%, follows highest bid by 10%; maximum hold 10 min.
-- Five filled entries per day, five-minute cooldown. No same-signal duplicate entries.
+- No daily trade-count cap by default; the daily loss trigger can halt entries.
+- Five-minute default cooldown. No same-signal duplicate entries.
 - Nearest qualifying strike within 0.5% of SPY; spread <= $0.05 and <= 10% of midpoint.
 - Liquidity checks require positive, fresh, noncrossed bid/ask and at least one contract
   at each side. No delta filter: Alpaca's 0DTE Greeks can be absent.

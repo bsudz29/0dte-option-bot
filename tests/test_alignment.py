@@ -167,3 +167,30 @@ def test_existing_state_migrates_once_preserving_budget_and_open_position(tmp_pa
     assert migrated.state.paused is False
     again = Engine(store, ReplayBroker())
     assert again.state.config_version == 2
+
+
+async def test_entry_after_fifty_fills_reaches_broker_with_unlimited_count(tmp_path, at, contract, quote):
+    store, broker = Store(tmp_path), ReplayBroker()
+    engine = Engine(store, broker)
+    s = engine.state
+    s.paused, s.reconciled, s.connected, s.feed_quality = False, True, True, 'real'
+    s.session_date = at.date().isoformat()
+    s.entries_today = 50
+    s.settings.max_entries_per_day = None
+    previous, bar = bars(at)
+    s.last_bar = previous
+    class Indicator:
+        def update(self, _):
+            return bias_for()
+        def dump(self):
+            return {}
+    engine.indicator = Indicator()
+    await engine.on_bar(bar, at, [contract], {contract.symbol: quote})
+    assert len(broker.orders) == 1
+    broker.fill(s.order.client_id, .5, at)
+    await engine.poll_order(at)
+    assert s.entries_today == 51
+    assert s.position is not None
+    restored = Engine(store, broker)
+    assert restored.state.entries_today == 51
+    assert restored.state.settings.max_entries_per_day is None
