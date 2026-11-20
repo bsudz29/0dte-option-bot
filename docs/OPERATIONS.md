@@ -64,7 +64,9 @@ login CLI on the Pi. Alternatively transfer the private token file using an encr
 channel and preserve ownership/0600 permissions. A different OAuth registration may
 require a fresh login; a copied Codex token is not supported.
 
-Set `MARKET_DATA_PROVIDER=robinhood` and restart the engine. Verify quote timestamps
+Set `MARKET_DATA_PROVIDER=robinhood`, then run `scripts/bot start` to recreate containers
+with the updated environment (on the Mac, prefix `DOCKER_CONTEXT=desktop-linux`).
+Docker's Restart button does not reload changes to `.env`. Verify quote timestamps
 during market hours and observe several paper orders before treating this feed as
 validated. This adapter calls only `get_equity_historicals`, `get_option_chains`,
 `get_option_instruments`, and `get_option_quotes`. Runtime account/order tools from

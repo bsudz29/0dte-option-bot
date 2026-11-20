@@ -33,6 +33,9 @@ def test_authentication_session_cookie_and_logout(client):
     assert response.status_code == 200
     assert response.json()["equity"] == 200
     assert response.json()["engine_stale"]
+    assert response.json()["settings"]["require_alignment"] is True
+    assert response.json()["entry_alignment"]["status"] == "warming_up"
+    assert response.json()["market_bar_stale"] is True
     assert "frame-ancestors 'none'" in response.headers["Content-Security-Policy"]
     assert client.post("/api/logout", headers=headers).status_code == 200
     assert client.get("/api/status").status_code == 401

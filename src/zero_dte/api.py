@@ -20,7 +20,7 @@ from pydantic import Field
 
 from .backtest import dataset_path
 from .models import Model, Settings, now_utc
-from .rules import ET, session_close
+from .rules import ET, entry_alignment, session_close
 from .storage import Store
 
 
@@ -160,7 +160,10 @@ def create_app(directory: str | Path | None = None, *, password: str | None = No
         quote_age = (now_utc() - state.position.last_quote_at).total_seconds() if (
             state.position and state.position.last_quote_at
         ) else None
+        bar_age = max(0, (now_utc() - state.last_bar.available_at).total_seconds()) if state.last_bar else None
         return {**state.model_dump(mode="json"), "equity": state.equity, "day_pnl": state.day_pnl,
+                "entry_alignment": entry_alignment(state.bias, state.last_bar).model_dump(mode="json"),
+                "market_bar_age_seconds": bar_age, "market_bar_stale": bar_age is None or bar_age > 90,
                 "unrealized": state.unrealized, "engine_stale": stale,
                 "server_time": now_utc().isoformat(), "backtest_allowed": allowed,
                 "backtest_reason": reason, "position_quote_age_seconds": quote_age,

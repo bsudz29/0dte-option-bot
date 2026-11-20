@@ -2,6 +2,7 @@ export type Settings = {
   symbol: 'SPY';
   entry_preset: 'confirmed_breakout' | 'confirmed_transition' | 'probable_breakout';
   extended_hours: boolean;
+  require_alignment: boolean;
   lookback: number;
   momentum_bars: number;
   max_premium: number;
@@ -27,7 +28,11 @@ export type Bias = {
   momentum_label: string; vwap_label: string; ema_stack: string; ready: boolean;
   strength_ratio: number; ema9: number | null; ema20: number | null;
   ema50: number | null; vwap: number | null;
+  regression_span: number | null; structure_direction: 'long' | 'short' | 'flat';
+  last_pivot_high: number | null; last_pivot_low: number | null;
 };
+export type EntryAlignment = {status: 'aligned' | 'conflict' | 'warming_up' | 'no_bias';
+  direction: 'long' | 'short' | 'flat'; checks: Record<string, boolean>; reasons: string[]};
 export type Trade = {id: string; symbol: string; kind: string; entry_time: string; exit_time: string;
   entry_price: number; exit_price: number; pnl: number; reason: string};
 export type Command = {id: string; kind: string; status: string; result: string | null; created_at: string};
@@ -37,6 +42,7 @@ export type Report = {
   win_rate: number | null; expectancy: number | null; note: string;
   coverage: {bars: number; quotes: number; gaps: number; open_exposure: boolean};
   trades: Trade[]; error?: string;
+  alignment_blocks?: number;
 };
 export type Job = {id: string; dataset: string; status: string; result: Report | {error: string} | null;
   created_at: string};
@@ -49,6 +55,7 @@ export type Snapshot = {
   provider: string; feed_quality: string; connected: boolean; reconciled: boolean;
   error: string | null; skip_reason: string; heartbeat: string | null; engine_stale: boolean;
   last_bar: Bar | null; bars: Bar[]; bias: Bias; commands: Command[];
+  entry_alignment: EntryAlignment; market_bar_age_seconds: number | null; market_bar_stale: boolean;
   trades: {payload: Trade}[]; jobs: Job[]; backtest_allowed: boolean; backtest_reason: string;
   position: null | {contract: {symbol: string; kind: string; strike: number; expiration: string};
     entry_price: number; entry_time: string; trailing_active: boolean; high_bid: number;

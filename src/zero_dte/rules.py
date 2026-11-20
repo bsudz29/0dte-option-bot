@@ -4,7 +4,18 @@ from datetime import date, datetime, timedelta
 from functools import lru_cache
 from zoneinfo import ZoneInfo
 
-from .models import Bar, Bias, Contract, EngineState, Position, Quote, Settings, money, tick_price
+from .models import (
+    Bar,
+    Bias,
+    Contract,
+    EngineState,
+    EntryAlignment,
+    Position,
+    Quote,
+    Settings,
+    money,
+    tick_price,
+)
 
 ET = ZoneInfo("America/New_York")
 
@@ -38,9 +49,45 @@ def session_times(at: datetime, config: Settings) -> tuple[datetime, datetime, d
     )
 
 
+def entry_alignment(bias: Bias, bar: Bar | None) -> EntryAlignment:
+    """Independent execution filter; never rewrites the original Pine conviction score."""
+    if not bias.ready or bar is None or any(value is None for value in (
+        bias.vwap, bias.vwap_slope, bias.ema9, bias.ema20, bias.ema50, bias.regression_span,
+    )):
+        return EntryAlignment(reasons=["Waiting for complete trend, VWAP, and EMA calculations"])
+    if bias.direction == "flat":
+        return EntryAlignment(status="no_bias", reasons=["Original indicator has no directional bias"])
+    long = bias.direction == "long"
+    vwap_ok = (bar.close > bias.vwap and bias.vwap_slope > 0) if long else (
+        bar.close < bias.vwap and bias.vwap_slope < 0
+    )
+    ema_ok = bias.ema9 > bias.ema20 > bias.ema50 if long else (
+        bias.ema9 < bias.ema20 < bias.ema50
+    )
+    slope_ok = bias.regression_span > 0 if long else bias.regression_span < 0
+    structure_ok = bias.structure_direction == bias.direction and (
+        (bias.last_pivot_low is not None and bar.close > bias.last_pivot_low) if long else (
+            bias.last_pivot_high is not None and bar.close < bias.last_pivot_high
+        )
+    )
+    checks = {"vwap": vwap_ok, "ema": ema_ok, "regression": slope_ok, "structure": structure_ok}
+    messages = {
+        "vwap": f"Price and VWAP slope are not aligned {bias.direction}",
+        "ema": "EMA stack is not bullish" if long else "EMA stack is not bearish",
+        "regression": "Regression slope is not rising" if long else "Regression slope is not falling",
+        "structure": "Confirmed pivot structure is absent, opposing, or broken by price",
+    }
+    reasons = [messages[name] for name, passed in checks.items() if not passed]
+    return EntryAlignment(status="conflict" if reasons else "aligned",
+                          direction=bias.direction if not reasons else "flat",
+                          checks=checks, reasons=reasons)
+
+
 def qualifying(config: Settings, bias: Bias, bar: Bar, previous: Bar | None) -> bool:
     minimum = 3 if config.entry_preset == "probable_breakout" else 4
     if not bias.ready or bias.direction == "flat" or bias.conviction < minimum:
+        return False
+    if config.require_alignment and entry_alignment(bias, bar).status != "aligned":
         return False
     if config.entry_preset == "confirmed_transition":
         return True

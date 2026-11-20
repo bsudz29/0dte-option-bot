@@ -33,6 +33,7 @@ class Settings(Model):
         "confirmed_breakout"
     )
     extended_hours: bool = True
+    require_alignment: bool = True
     lookback: int = Field(90, ge=20, le=200)
     momentum_bars: int = Field(4, ge=2, le=10)
     max_premium: float = Field(60, gt=0, le=200)
@@ -149,10 +150,21 @@ class Bias(Model):
     ema20: float | None = None
     ema50: float | None = None
     strength_ratio: float = 0
+    regression_span: float | None = None
+    structure_direction: Literal["long", "short", "flat"] = "flat"
+    last_pivot_high: float | None = None
+    last_pivot_low: float | None = None
     ema_stack: str = "Mixed"
     vwap_label: str = "Warming up"
     momentum_label: str = "Weak / Mixed"
     ready: bool = False
+
+
+class EntryAlignment(Model):
+    status: Literal["aligned", "conflict", "warming_up", "no_bias"] = "warming_up"
+    direction: Literal["long", "short", "flat"] = "flat"
+    checks: dict[str, bool] = Field(default_factory=dict)
+    reasons: list[str] = Field(default_factory=list)
 
 
 class Order(Model):
@@ -207,6 +219,7 @@ class EngineState(Model):
     settings: Settings = Field(default_factory=Settings)
     pending_settings: Settings | None = None
     config_version: int = 1
+    entry_policy_version: Literal[0, 1] = 1
     settings_revision: int = 1
     applied_commands: dict[str, str] = Field(default_factory=dict)
     provider: str = "unconfigured"

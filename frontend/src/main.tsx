@@ -5,6 +5,7 @@ import { Activity, ArrowDownLeft, ArrowUpRight, BarChart3, Check, ChevronRight,
   Radio, RefreshCw, Settings2, ShieldCheck, Square, TrendingUp, WifiOff } from 'lucide-react';
 import type { Bar, Report, Settings, Snapshot } from './types';
 import './style.css';
+import './alignment.css';
 
 const dollars = (n: number | null | undefined) => n == null ? '—' : new Intl.NumberFormat('en-US', {
   style: 'currency', currency: 'USD', minimumFractionDigits: 2,
@@ -144,8 +145,19 @@ function Metrics({data}: {data: Snapshot}) {
 
 function Overview({data}: {data: Snapshot}) {
   const b = data.bias, p = data.position;
+  const a = data.entry_alignment;
+  const filtered = data.settings.require_alignment;
+  const conflicted = filtered && a.status === 'conflict';
+  const noFreshSignal = data.market_bar_stale;
+  const neutral = conflicted || noFreshSignal || (filtered && a.status !== 'aligned');
+  const rawDirection = b.direction === 'flat' ? 'Flat' : b.direction === 'long' ? 'Long' : 'Short';
+  const title = !b.ready ? 'Warming up' : noFreshSignal ? 'No fresh signal' : conflicted ? 'Mixed signals' :
+    filtered && a.status === 'warming_up' ? 'Checking alignment' : b.direction === 'flat' ? 'No direction' :
+    `${filtered ? 'Aligned ' : ''}${b.direction === 'long' ? 'Long' : 'Short'} bias`;
   const rows = [
-    ['Trend', ['Weak', 'Moderate', 'Strong'][b.trend_level]], ['Momentum / volume', b.momentum_label],
+    ['Confirmed pivots', b.structure_direction === 'long' ? 'Higher highs / lows' : b.structure_direction === 'short' ? 'Lower highs / lows' : 'Mixed'],
+    [`${data.settings.lookback}-bar slope`, b.regression_span == null ? '—' : b.regression_span > 0 ? 'Rising' : b.regression_span < 0 ? 'Falling' : 'Flat'],
+    ['Momentum / volume', b.momentum_label],
     ['VWAP', b.vwap_label], ['EMA stack', b.ema_stack],
   ];
   return <><Metrics data={data}/><div className="market-grid">
@@ -154,14 +166,20 @@ function Overview({data}: {data: Snapshot}) {
       <div className="price mono">{data.last_bar ? dollars(data.last_bar.close) : '—'}<span>Last completed candle</span></div></div>
       <PriceChart bars={data.bars}/><div className="chart-footer"><span><span className="dot"/>{data.provider}</span><span>Bar close {data.last_bar ? clock(new Date(new Date(data.last_bar.timestamp).getTime() + 60000).toISOString()) : '—'} ET</span></div>
     </section>
-    <section className="panel bias-panel"><div className="panel-head"><h2>Market bias</h2><span className="tag">LIVE logic</span></div>
-      <div className={`bias-verdict ${b.direction === 'long' ? 'positive' : b.direction === 'short' ? 'negative' : ''}`}>
-        {b.direction === 'long' ? <ArrowUpRight size={34}/> : b.direction === 'short' ? <ArrowDownLeft size={34}/> : <span className="flat-line"/>}
-        <strong>{b.ready ? b.direction === 'flat' ? 'No direction' : b.direction === 'long' ? 'Long bias' : 'Short bias' : 'Warming up'}</strong>
-        <span>{b.ready ? conviction[b.conviction] : `${data.bars.length} candles loaded`}</span>
-      </div><div className="conviction-meter" aria-label={`Conviction ${b.conviction} of 4`}>{[1,2,3,4].map(n => <i key={n} className={b.ready && n <= b.conviction ? 'filled' : ''}/>)}</div>
+    <section className="panel bias-panel"><div className="panel-head"><h2>Market bias</h2><span className={`tag ${noFreshSignal ? 'warning' : ''}`}>{noFreshSignal ? 'Stale candle' : 'Closed 1m'}</span></div>
+      <div className={`bias-verdict ${neutral ? 'warning' : b.direction === 'long' ? 'positive' : b.direction === 'short' ? 'negative' : ''}`}>
+        {neutral || b.direction === 'flat' ? <span className="flat-line"/> : b.direction === 'long' ? <ArrowUpRight size={34}/> : <ArrowDownLeft size={34}/>}
+        <strong>{title}</strong>
+        <span>{!b.ready ? `${data.bars.length} candles loaded` : noFreshSignal ? 'Awaiting a fresh completed candle' : conflicted ? 'Entries blocked by alignment' : conviction[b.conviction]}</span>
+      </div><div className={`conviction-meter ${neutral ? 'conflicted' : ''}`} aria-label={`Original Pine conviction ${b.conviction} of 4`}>{[1,2,3,4].map(n => <i key={n} className={b.ready && n <= b.conviction ? 'filled' : ''}/>)}</div>
+      <div className="indicator-reference">Original Pine: <strong>{b.ready ? `${rawDirection} · ${conviction[b.conviction]} (${b.conviction}/4)` : 'Warming up'}</strong></div>
       <dl className="bias-rows">{rows.map(([label, value]) => <div key={label}><dt>{label}</dt><dd>{b.ready ? value : '—'}</dd></div>)}</dl>
-      <div className="panel-note"><CircleHelp size={14}/><span>Bias is a filter. Entry and risk checks still apply.</span></div>
+      <details className="alignment-details"><summary>Entry alignment: {!filtered ? 'off' : a.status === 'aligned' ? 'passes' : a.status === 'conflict' ? 'blocked' : a.status === 'no_bias' ? 'no bias' : 'warming up'}</summary>
+        {!filtered && <p>Original signal rules selected. Alignment checks are informational.</p>}
+        {Object.keys(a.checks).length > 0 && <dl>{Object.entries(a.checks).map(([key, passes]) => <div key={key}><dt>{{vwap:'VWAP position & slope',ema:'EMA stack',regression:'Regression direction',structure:'Unbroken pivot structure'}[key] || key}</dt><dd className={passes ? 'positive' : 'warning'}>{passes ? 'Pass' : 'Fail'}</dd></div>)}</dl>}
+        {a.reasons.length > 0 && <ul>{a.reasons.map(reason => <li key={reason}>{reason}</li>)}</ul>}
+      </details>
+      <div className="panel-note"><Clock3 size={14}/><span>As of {data.last_bar ? clock(new Date(new Date(data.last_bar.timestamp).getTime() + 60000).toISOString()) : '—'} ET. Alignment is an entry filter; exits remain active.</span></div>
     </section>
   </div><div className="bottom-grid"><section className="panel"><div className="panel-head"><h2>Position management</h2><span className="tag">{p ? 'Managing' : 'No position'}</span></div>
     {p ? <div className="position-content"><div className="position-title"><strong>SPY {p.contract.strike} {p.contract.kind}</strong><span className="mono">{dollars(data.unrealized)}</span></div>
@@ -205,6 +223,7 @@ function Strategy({data, save, busy}: {data: Snapshot; save: (settings: Settings
       <fieldset className="preset-grid"><legend className="sr-only">Entry preset</legend>{presets.map(p => <label key={p.id} className={`preset ${draft.entry_preset === p.id ? 'selected' : ''}`}>
         <input type="radio" name="entry_preset" value={p.id} checked={draft.entry_preset === p.id} onChange={() => field('entry_preset', p.id)}/><span className="radio-mark">{draft.entry_preset === p.id && <Check size={13}/>}</span>
         <strong>{p.title}</strong><span>{p.text}</span></label>)}</fieldset>
+      <div className="alignment-setting"><label className="check-field"><input type="checkbox" checked={draft.require_alignment} onChange={e => field('require_alignment', e.target.checked)}/>Require aligned trend, VWAP, and EMAs</label><p>Calls require rising regression, bullish VWAP and EMA alignment, and unbroken bullish pivots. Puts require the reverse. Turn off only to compare the original signal rules.</p></div>
     </section><div className="settings-grid"><section className="panel"><div className="panel-head"><h2>Position & daily risk</h2><ShieldCheck size={17}/></div><div className="fields">
       {number('max_premium', 'Maximum position premium', 1, 200, .01, '$')}{number('daily_loss_limit', 'Daily loss trigger', 1, 200, .01, '$')}
       {number('max_entries_per_day', 'Maximum entries per day', 1, 50)}{number('cooldown_minutes', 'Entry cooldown', 0, 60, 1, 'min')}
@@ -243,7 +262,7 @@ function Backtests({data, csrf, announce}: {data: Snapshot; csrf: string; announ
       return <section className="panel" key={job.id}><div className="panel-head"><div><h2>{job.dataset}</h2><span className="small muted">{clock(job.created_at)} ET</span></div><div className="save-actions"><span className={`tag ${job.status === 'failed' ? 'negative' : ''}`}>{job.status}</span>{job.status === 'queued' && <button type="button" onClick={async () => {try {await request(`/api/backtests/${job.id}/cancel`, {method: 'POST'}, csrf); announce('Queued backtest canceled.');} catch(e) {announce((e as Error).message);}}}>Cancel queued job</button>}</div></div>
         {job.result && 'error' in job.result ? <p className="error-text report-note">{job.result.error}</p> : result ? <>
           <div className="report-metrics"><div><span>Options P&L</span><strong className="mono">{dollars(result.pnl)}</strong></div><div><span>Maximum drawdown</span><strong className="mono">{dollars(result.max_drawdown)}</strong></div><div><span>Signals / trades</span><strong className="mono">{result.signals} / {result.trade_count}</strong></div><div><span>Win rate</span><strong className="mono">{result.win_rate == null ? '—' : `${result.win_rate.toFixed(1)}%`}</strong></div></div>
-          <div className="report-note"><span className="tag">{result.mode.replaceAll('_', ' ')}</span><p>{result.note}</p><span className="small muted">{result.coverage.bars.toLocaleString()} bars · {result.coverage.quotes.toLocaleString()} quotes · {result.coverage.gaps} gaps · {result.source}</span></div>
+          <div className="report-note"><span className="tag">{result.mode.replaceAll('_', ' ')}</span><p>{result.note}</p><span className="small muted">{result.coverage.bars.toLocaleString()} bars · {result.coverage.quotes.toLocaleString()} quotes · {result.coverage.gaps} gaps · {result.alignment_blocks || 0} setups filtered · {result.source}</span></div>
         </> : <div className="empty-state compact"><RefreshCw size={22}/><p>{job.status === 'queued' ? 'Waiting for the separate backtest worker.' : 'Reading data in bounded chunks. The trading engine runs independently.'}</p></div>}
       </section>;
     })}</>;

@@ -50,6 +50,9 @@ Alpaca option OHLC bars are not substituted for historical bid/ask quotes.
   including slippage, and quotes have nonzero size. Quantity is one contract.
 - The same production entry, exit, cancellation, daily-risk, and affordability rules run
   against a simulated broker and clock. No live network calls are made by replay.
+- Directional alignment is on by default. Reports count raw setups rejected by VWAP,
+  EMA, regression-direction, or broken-pivot checks. Disable the alignment setting for
+  an explicit comparison against the original indicator policy on the same dataset.
 - Expired contract caches are discarded; input is streamed line by line. Dashboard
   reports retain at most 200 trades and 200 example signals.
 - Missing real quotes, incomplete declared coverage, stale holding quotes, or unresolved

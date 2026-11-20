@@ -69,7 +69,13 @@ class Store:
             row = db.execute("SELECT payload, indicator FROM state WHERE id=1").fetchone()
         if row is None:
             return EngineState(), {}
-        return EngineState.model_validate_json(row["payload"]), json.loads(row["indicator"])
+        payload = json.loads(row["payload"])
+        if "entry_policy_version" not in payload:
+            payload["entry_policy_version"] = 0
+            # A pre-update position was entered with the original policy. Retain that audit fact.
+            if payload.get("position"):
+                payload["position"]["settings"].setdefault("require_alignment", False)
+        return EngineState.model_validate(payload), json.loads(row["indicator"])
 
     def save(self, state: EngineState, indicator: dict, *, trade: dict | None = None):
         stamp = now_utc().isoformat()

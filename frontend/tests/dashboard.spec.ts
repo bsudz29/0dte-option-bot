@@ -13,6 +13,7 @@ test('sign in, navigation, saved settings, acknowledgments, and sign out', async
   await signIn(page);
   await page.getByRole('button', {name: 'Strategy', exact: true}).click();
   await page.getByRole('radio', {name: 'Probable + breakout'}).check();
+  await expect(page.getByLabel('Require aligned trend, VWAP, and EMAs')).toBeChecked();
   await page.getByLabel('Distance below highest bid').fill('8');
   await page.getByRole('button', {name: 'Save settings'}).click();
   await expect(page.getByRole('status')).toContainText('Engine acknowledged', {timeout: 10000});
@@ -20,11 +21,33 @@ test('sign in, navigation, saved settings, acknowledgments, and sign out', async
   await page.getByRole('button', {name: 'Strategy', exact: true}).click();
   await expect(page.getByRole('radio', {name: 'Probable + breakout'})).toBeChecked();
   await expect(page.getByLabel('Distance below highest bid')).toHaveValue('8');
+  await expect(page.getByLabel('Require aligned trend, VWAP, and EMAs')).toBeChecked();
   await page.getByRole('button', {name: 'Activity', exact: true}).click();
   await expect(page.getByRole('heading', {name: 'Command acknowledgments'})).toBeVisible();
   await page.getByRole('button', {name: 'Sign out'}).click();
   await expect(page.getByLabel('Dashboard password')).toBeVisible();
   expect(errors).toEqual([]);
+});
+
+test('conflicting original bias is blocked, aligned bias passes, and stale data is explicit', async ({page}) => {
+  await signIn(page);
+  await page.request.post('/__test/bias-case', {data: {case: 'conflict'}});
+  const panel = page.locator('.bias-panel');
+  await expect(panel.getByText('Mixed signals', {exact: true})).toBeVisible({timeout: 10000});
+  await expect(panel.getByText('Long · Probable (3/4)', {exact: true})).toBeVisible();
+  await panel.locator('summary').click();
+  await expect(panel.getByText('Fail', {exact: true})).toHaveCount(4);
+  await expect(panel.getByText('Falling', {exact: true})).toBeVisible();
+  await page.setViewportSize({width: 390, height: 1000});
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
+  await page.setViewportSize({width: 1440, height: 1100});
+  await page.screenshot({path: '../artifacts/alignment-conflict.png'});
+  await page.request.post('/__test/bias-case', {data: {case: 'aligned'}});
+  await expect(panel.getByText('Aligned Long bias', {exact: true})).toBeVisible({timeout: 10000});
+  await expect(panel.getByText('Pass', {exact: true})).toHaveCount(4);
+  await page.request.post('/__test/bias-case', {data: {case: 'stale'}});
+  await expect(panel.getByText('No fresh signal', {exact: true})).toBeVisible({timeout: 10000});
+  await expect(panel.getByText('Stale candle', {exact: true})).toBeVisible();
 });
 
 test('open position retains exit settings across edits and browser reload', async ({page}) => {

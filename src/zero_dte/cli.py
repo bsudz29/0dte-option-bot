@@ -61,7 +61,7 @@ async def engine_service():
         engine = Engine(store, UnconfiguredBroker())
         state = engine.state
         state.paused, state.reconciled, state.connected = True, False, False
-        state.error = "Set Alpaca paper credentials in .env, then restart the engine"
+        state.error = "Set Alpaca paper credentials in .env, then run scripts/bot start to reload"
         state.provider = os.getenv("MARKET_DATA_PROVIDER", "alpaca")
         while not stop.is_set():
             await engine.commands(now_utc())

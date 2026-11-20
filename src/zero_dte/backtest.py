@@ -148,6 +148,9 @@ async def run_backtest(path: Path, config: Settings, *, latency_ms: int = 250,
             await engine.on_bar(bar, at, list(contracts.values()), quotes,
                                 entries=not record.get("warmup", False))
             signal = qualifying(config, s.bias, bar, previous)
+            if (config.require_alignment and not record.get("warmup", False) and not signal
+                and qualifying(config.model_copy(update={"require_alignment": False}), s.bias, bar, previous)):
+                counts["alignment_blocks"] += 1
             if signal and not record.get("warmup", False):
                 counts["signals"] += 1
                 if len(signals) < 200:
@@ -198,6 +201,7 @@ async def run_backtest(path: Path, config: Settings, *, latency_ms: int = 250,
                      "indicator_warmed": s.bias.ready,
                      "open_exposure": unresolved},
         "signals": counts["signals"], "signal_examples": signals,
+        "alignment_blocks": counts["alignment_blocks"],
         "trade_count": store.trade_count, "trades": trades, "skips": dict(skips),
         "pnl": money(s.realized) if valid_pnl else None,
         "return_pct": s.realized / 200 * 100 if valid_pnl else None,

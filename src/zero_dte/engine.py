@@ -22,7 +22,7 @@ from .models import (
     now_utc,
     tick_price,
 )
-from .rules import ET, choose_contract, entry_block, exit_reason, qualifying
+from .rules import ET, choose_contract, entry_alignment, entry_block, exit_reason, qualifying
 from .storage import Store
 
 log = logging.getLogger(__name__)
@@ -36,6 +36,19 @@ class Engine:
         self.allow_indicative = allow_indicative
         self.state.reconciled = False
         self.state.connected = False
+        if self.indicator.bars:
+            self.state.bias = self.indicator.current_bias()
+        if self.state.entry_policy_version == 0:
+            self.state.entry_policy_version = 1
+            self.state.config_version += 1
+            self.state.settings_revision += 1
+            self.state.previous_qualifying = False
+            self.persist()
+            self.store.event("entry_policy_updated", {
+                "config_version": self.state.config_version,
+                "require_alignment": self.state.settings.require_alignment,
+                "reason": "Separate aligned-entry filter; original Pine scoring preserved",
+            })
 
     def persist(self, *, trade=None):
         self.store.save(self.state, self.indicator.dump(), trade=trade)
@@ -261,12 +274,14 @@ class Engine:
         s.bias = self.indicator.update(bar)
         s.last_bar = bar
         s.bars = (s.bars + [bar])[-360:]
+        alignment = entry_alignment(s.bias, bar)
         signal = qualifying(s.settings, s.bias, bar, previous)
         was_qualifying = s.previous_qualifying and s.previous_direction == s.bias.direction
         s.previous_qualifying = signal
         s.previous_direction = s.bias.direction
         self.store.record("bar", {**bar.model_dump(mode="json"),
                                   "bias": s.bias.model_dump(mode="json"),
+                                  "entry_alignment": alignment.model_dump(mode="json"),
                                   "provider": s.provider, "quality": s.feed_quality,
                                   "config_version": s.config_version, "warmup": not entries})
         if not entries:
@@ -278,6 +293,9 @@ class Engine:
         blocked = entry_block(s, at, allow_indicative=self.allow_indicative)
         if blocked:
             s.skip_reason = blocked
+            return
+        if s.settings.require_alignment and alignment.status != "aligned":
+            s.skip_reason = "Alignment filter: " + "; ".join(alignment.reasons)
             return
         if not signal or was_qualifying:
             s.skip_reason = "Waiting for a new qualifying signal"

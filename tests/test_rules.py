@@ -29,7 +29,7 @@ def test_early_close_and_holiday(at):
 def test_entry_presets(at, preset, conviction, expected):
     prior = Bar(timestamp=at - timedelta(minutes=2), open=714, high=715, low=713, close=714, volume=100)
     bar = Bar(timestamp=at - timedelta(minutes=1), open=715, high=717, low=714, close=716, volume=100)
-    assert qualifying(Settings(entry_preset=preset), Bias(direction="long", conviction=conviction,
+    assert qualifying(Settings(entry_preset=preset, require_alignment=False), Bias(direction="long", conviction=conviction,
                       ready=True), bar, prior) is expected
 
 

@@ -79,12 +79,7 @@ class BiasIndicator:
         self.pv += (bar.high + bar.low + bar.close) / 3 * bar.volume
         self.vol += bar.volume
         vwap = self.pv / self.vol if self.vol else None
-        slope = None
         if vwap is not None:
-            if len(self.vwaps) >= 10:
-                slope = vwap - self.vwaps[-10]
-            elif len(self.vwaps) >= 5:
-                slope = vwap - self.vwaps[-5]
             self.vwaps.append(vwap)
         self.bars.append(bar)
         self.seen += 1
@@ -101,6 +96,21 @@ class BiasIndicator:
                 center.low < b.low for b in window[6:]
             ):
                 self.lows = (self.lows + [center.low])[-2:]
+        return self.current_bias()
+
+    def current_bias(self) -> Bias:
+        """Read the latest completed-bar calculation without advancing indicator state."""
+        if not self.bars:
+            return Bias()
+        bars = list(self.bars)
+        bar = bars[-1]
+        vwap = self.pv / self.vol if self.vol else None
+        slope = None
+        if vwap is not None:
+            if len(self.vwaps) >= 11:
+                slope = vwap - self.vwaps[-11]
+            elif len(self.vwaps) >= 6:
+                slope = vwap - self.vwaps[-6]
         long = short = False
         if len(self.highs) == len(self.lows) == 2:
             long = self.highs[1] > self.highs[0] and self.lows[1] > self.lows[0]
@@ -108,14 +118,16 @@ class BiasIndicator:
 
         n = self.settings.lookback
         ratio = 0.0
-        if len(bars) >= n and self.atr:
+        span = None
+        if len(bars) >= n:
             closes = [b.close for b in bars[-n:]]
             mean_x = (n - 1) / 2
             # ta.linreg(close, n, 0) - ta.linreg(close, n, n-1): whole fitted span.
             slope_lr = sum((i - mean_x) * c for i, c in enumerate(closes)) / sum(
                 (i - mean_x) ** 2 for i in range(n)
             )
-            ratio = abs(slope_lr * (n - 1)) / self.atr
+            span = slope_lr * (n - 1)
+            ratio = abs(span) / self.atr if self.atr else 0
         trend = 2 if ratio >= 0.4 and (long or short) else (
             1 if 0.15 <= ratio < 0.4 and (long or short) else 0
         )
@@ -157,7 +169,11 @@ class BiasIndicator:
             direction=direction, conviction=max(final_long, final_short) if direction != "flat" else 0,
             trend_level=trend, momentum_long=bull, momentum_short=bear,
             vwap=vwap, vwap_slope=slope, ema9=e9, ema20=e20, ema50=e50,
-            strength_ratio=ratio, ema_stack="Bull 9>20>50" if ema_vote == 1 else (
+            strength_ratio=ratio, regression_span=span,
+            structure_direction="long" if long else "short" if short else "flat",
+            last_pivot_high=self.highs[-1] if self.highs else None,
+            last_pivot_low=self.lows[-1] if self.lows else None,
+            ema_stack="Bull 9>20>50" if ema_vote == 1 else (
                 "Bear 9<20<50" if ema_vote == -1 else "Mixed"
             ), vwap_label=label,
             momentum_label="Strong Long" if bull == 2 else "Moderate Long" if bull == 1 else (

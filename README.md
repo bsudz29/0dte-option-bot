@@ -39,6 +39,9 @@ not direct state writes, and an open position retains its entry configuration.
 - SPY one-minute standard candles, extended hours, LIVE bias, 90/4 inputs.
 - Entries 09:35–15:00 Eastern; closing begins 15:15. Early-close sessions shorten these.
 - Confirmed bias + prior-candle breakout by default; change presets in Strategy.
+- Entries also require VWAP/EMA alignment, a matching signed regression slope, and
+  confirmed pivot structure that price has not broken. Calls require bullish alignment;
+  puts require bearish alignment. The original Pine score remains available separately.
 - Initial stop 15%; trail activates at +15%, follows highest bid by 10%; maximum hold 10 min.
 - Five filled entries per day, five-minute cooldown. No same-signal duplicate entries.
 - Nearest qualifying strike within 0.5% of SPY; spread <= $0.05 and <= 10% of midpoint.
@@ -76,6 +79,16 @@ regression span, five-bar pivot delay, Pine-style positive rounding, and +/-1 vo
 clamp. It evaluates closed candles; TradingView's forming candle can change intrabar.
 Independent TradingView export comparisons remain necessary to certify numerical parity.
 See [indicator attribution](THIRD_PARTY_NOTICES.md).
+
+The dashboard separates the original Pine verdict from entry alignment. Conflicting
+inputs show **Mixed signals** and block entries with the alignment filter enabled.
+Missing calculations fail closed. Stale candles show **No fresh signal** with the
+last completed-candle time. Disable the alignment checkbox only to compare the original
+signal policy; replay and paper execution use the same selected setting. This filter
+enforces directional consistency; it does not establish improved profitability.
+
+Existing ledgers upgrade the entry policy once, incrementing configuration/revision
+numbers while preserving account P&L, positions, and existing exit settings.
 
 ## Backtests and replay
 

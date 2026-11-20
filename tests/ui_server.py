@@ -9,7 +9,7 @@ from pathlib import Path
 from zero_dte.api import create_app
 from zero_dte.broker import ReplayBroker
 from zero_dte.engine import Engine
-from zero_dte.models import Bar, Contract, Position, now_utc
+from zero_dte.models import Bar, Bias, Contract, Position, now_utc
 
 root = Path(tempfile.mkdtemp(prefix="zero-dte-ui-"))
 app = create_app(root, password="browser-test-password", frontend=Path("frontend/dist"))
@@ -72,5 +72,28 @@ async def close_position():
     s.position, s.order, s.order_contract = None, None, None
     broker.held.clear()
     engine.activate_pending()
+    engine.persist()
+    return {"ok": True}
+
+
+@app.post("/__test/bias-case")
+async def bias_case(body: dict):
+    moment = now_utc().replace(second=0, microsecond=0)-timedelta(minutes=1)
+    name = body["case"]
+    s.settings.require_alignment = True
+    s.last_bar = Bar(timestamp=moment, open=714.9, high=715.2, low=714.8,
+                     close=715, volume=100000)
+    s.bias = Bias(direction="long", conviction=3, trend_level=2, momentum_long=2,
+                  ready=True, vwap=714, vwap_slope=.1, ema9=715, ema20=714,
+                  ema50=713, ema_stack="Bull 9>20>50", vwap_label="Above · Rising",
+                  momentum_label="Strong Long", regression_span=1,
+                  structure_direction="long", last_pivot_low=714, last_pivot_high=716)
+    if name in {"conflict", "stale"}:
+        s.bias.vwap, s.bias.vwap_slope = 723.78, -.006
+        s.bias.ema9, s.bias.ema20, s.bias.ema50 = 714.297, 714.303, 714.642
+        s.bias.ema_stack, s.bias.vwap_label = "Bear 9<20<50", "Below · Falling"
+        s.bias.regression_span, s.bias.last_pivot_low = -.694, 715.18
+    if name == "stale":
+        s.last_bar.timestamp -= timedelta(minutes=5)
     engine.persist()
     return {"ok": True}
