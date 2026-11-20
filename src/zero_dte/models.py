@@ -138,6 +138,32 @@ class Quote(Model):
         return self.ask >= self.bid > 0 and self.bid_size > 0 and self.ask_size > 0
 
 
+class SpotQuote(Model):
+    symbol: Literal["SPY"] = "SPY"
+    price: float = Field(gt=0)
+    timestamp: datetime
+    source: str
+    quality: Literal["real", "limited", "synthetic"] = "real"
+
+    @field_validator("timestamp")
+    @classmethod
+    def aware(cls, value: datetime) -> datetime:
+        if value.tzinfo is None:
+            raise ValueError("Trade timestamp must include a timezone")
+        return value.astimezone(UTC)
+
+
+class FormingCandle(Model):
+    timestamp: datetime
+    open: float
+    high: float
+    low: float
+    close: float
+    updated_at: datetime
+    observations: int = 1
+    origin: Literal["sampled_trades"] = "sampled_trades"
+
+
 class Bias(Model):
     direction: Literal["long", "short", "flat"] = "flat"
     conviction: int = 0
@@ -230,6 +256,11 @@ class EngineState(Model):
     skip_reason: str = "Waiting for data"
     heartbeat: datetime | None = None
     bars: list[Bar] = Field(default_factory=list)
+    live_quote: SpotQuote | None = None
+    forming_candle: FormingCandle | None = None
+    live_quote_error: str | None = None
+    market_data_requested_at: datetime | None = None
+    market_data_received_at: datetime | None = None
 
     @property
     def unrealized(self) -> float:

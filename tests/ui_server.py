@@ -9,7 +9,7 @@ from pathlib import Path
 from zero_dte.api import create_app
 from zero_dte.broker import ReplayBroker
 from zero_dte.engine import Engine
-from zero_dte.models import Bar, Bias, Contract, Position, now_utc
+from zero_dte.models import Bar, Bias, Contract, Position, SpotQuote, now_utc
 
 root = Path(tempfile.mkdtemp(prefix="zero-dte-ui-"))
 app = create_app(root, password="browser-test-password", frontend=Path("frontend/dist"))
@@ -95,5 +95,14 @@ async def bias_case(body: dict):
         s.bias.regression_span, s.bias.last_pivot_low = -.694, 715.18
     if name == "stale":
         s.last_bar.timestamp -= timedelta(minutes=5)
+    engine.persist()
+    return {"ok": True}
+
+
+@app.post("/__test/live-quote")
+async def live_quote(body: dict):
+    at = now_utc()
+    engine.observe_spot(SpotQuote(price=body["price"], timestamp=at,
+                                 source="Browser fixture", quality="synthetic"), at)
     engine.persist()
     return {"ok": True}

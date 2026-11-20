@@ -69,7 +69,7 @@ Requests specify their feed; there is no hidden subscription fallback.
 
 For your Robinhood MCP account, see [standalone OAuth setup](docs/OPERATIONS.md).
 The chat's existing connection does **not** authenticate a Docker container. The
-adapter allows only four market-data tools and stores OAuth tokens locally with
+adapter allows only five market-data tools and stores OAuth tokens locally with
 0600 permissions. A standalone market-hours freshness test is still required before
 using it for scalping evaluation. Alpaca remains the execution broker.
 
@@ -77,6 +77,15 @@ Different vendors' OHLCV and warmup histories can give different bias readings.
 The Python port preserves the source calculations, including its whole-window
 regression span, five-bar pivot delay, Pine-style positive rounding, and +/-1 vote
 clamp. It evaluates closed candles; TradingView's forming candle can change intrabar.
+
+The chart samples the newest timestamped SPY trade about every two seconds, with
+updates delivered to the dashboard every two seconds. Its translucent forming candle
+contains only observed trades (no estimated volume or full-tape OHLC), and is replaced
+by the provider's official completed bar. Samples older than 15 seconds are hidden.
+These samples never update indicators, generate signals, or submit orders. Closed bars
+are fetched every ten seconds, so signals follow the provider's completed-bar availability.
+Robinhood RPC requests have a 20-second timeout and reconnect after failures; a separate
+45-second historical-request watchdog prevents an overnight stall from persisting.
 Independent TradingView export comparisons remain necessary to certify numerical parity.
 See [indicator attribution](THIRD_PARTY_NOTICES.md).
 

@@ -3,7 +3,7 @@ import { createRoot } from 'react-dom/client';
 import { Activity, ArrowDownLeft, ArrowUpRight, BarChart3, Check, ChevronRight,
   CircleHelp, Clock3, FlaskConical, Layers3, LockKeyhole, LogOut, Pause, Play,
   Radio, RefreshCw, Settings2, ShieldCheck, Square, TrendingUp, WifiOff } from 'lucide-react';
-import type { Bar, Report, Settings, Snapshot } from './types';
+import type { Bar, FormingCandle, Report, Settings, Snapshot } from './types';
 import './style.css';
 import './alignment.css';
 
@@ -42,10 +42,10 @@ async function request(path: string, options: RequestInit = {}, csrf = '') {
   return response.json();
 }
 
-function PriceChart({bars}: {bars: Bar[]}) {
+function PriceChart({bars, forming}: {bars: Bar[]; forming: FormingCandle | null}) {
   const ref = useRef<HTMLCanvasElement>(null);
   const [hover, setHover] = useState<number | null>(null);
-  const shown = bars.slice(-120);
+  const shown = [...bars.filter(b => !forming || b.timestamp !== forming.timestamp), ...(forming ? [forming] : [])].slice(-120);
   useEffect(() => {
     const canvas = ref.current;
     if (!canvas) return;
@@ -76,9 +76,15 @@ function PriceChart({bars}: {bars: Bar[]}) {
       shown.forEach((b, i) => {
         const x = left + (i + .5) * step;
         ctx.fillStyle = ctx.strokeStyle = b.close >= b.open ? '#a4d9b4' : '#d59184';
+        ctx.globalAlpha = 'origin' in b ? .65 : 1;
         ctx.beginPath(); ctx.moveTo(x, y(b.high)); ctx.lineTo(x, y(b.low)); ctx.stroke();
         ctx.fillRect(x - body / 2, Math.min(y(b.open), y(b.close)), body, Math.max(1, Math.abs(y(b.open) - y(b.close))));
       });
+      ctx.globalAlpha = 1;
+      if (forming) {
+        ctx.strokeStyle = '#a4d9b4'; ctx.setLineDash([3, 4]); ctx.beginPath();
+        ctx.moveTo(left, y(forming.close)); ctx.lineTo(right, y(forming.close)); ctx.stroke(); ctx.setLineDash([]);
+      }
       [0, Math.floor(shown.length / 2), shown.length - 1].forEach(i => {
         ctx.fillStyle = '#97a7a1';
         ctx.fillText(clock(shown[i].timestamp).replace(/:\d{2} /, ' '),
@@ -93,14 +99,14 @@ function PriceChart({bars}: {bars: Bar[]}) {
     draw();
     const observer = new ResizeObserver(draw); observer.observe(canvas);
     return () => observer.disconnect();
-  }, [bars, hover]);
+  }, [bars, forming, hover]);
   const selected = hover == null ? shown.at(-1) : shown[hover];
   return <div className="chart-wrap">
     <div className="chart-readout mono">{selected ? <>
-      <span>O {selected.open.toFixed(2)}</span><span>H {selected.high.toFixed(2)}</span>
+      {'origin' in selected && <span className="positive">Forming · sampled trades</span>}<span>O {selected.open.toFixed(2)}</span><span>H {selected.high.toFixed(2)}</span>
       <span>L {selected.low.toFixed(2)}</span><span>C {selected.close.toFixed(2)}</span>
     </> : <span>Completed candles will appear when market data connects</span>}</div>
-    <canvas ref={ref} role="img" aria-label={shown.length ? `SPY one-minute candlestick chart, last close ${shown.at(-1)!.close}` : 'SPY chart awaiting market data'}
+    <canvas ref={ref} role="img" aria-label={shown.length ? `SPY one-minute candlestick chart, ${forming ? 'forming price' : 'last close'} ${shown.at(-1)!.close}` : 'SPY chart awaiting market data'}
       onMouseMove={event => {
         const r = event.currentTarget.getBoundingClientRect();
         setHover(Math.max(0, Math.min(shown.length - 1, Math.floor((event.clientX - r.left - 8) / (r.width - 76) * shown.length))));
@@ -163,8 +169,8 @@ function Overview({data}: {data: Snapshot}) {
   return <><Metrics data={data}/><div className="market-grid">
     <section className="panel chart-panel"><div className="panel-head"><div className="instrument"><span className="symbol-mark">S</span>
       <div><h2>SPY <span className="muted normal">S&P 500 ETF</span></h2><span className="small muted">1 minute · {data.settings.extended_hours ? 'Extended' : 'Regular'} hours · Eastern</span></div></div>
-      <div className="price mono">{data.last_bar ? dollars(data.last_bar.close) : '—'}<span>Last completed candle</span></div></div>
-      <PriceChart bars={data.bars}/><div className="chart-footer"><span><span className="dot"/>{data.provider}</span><span>Bar close {data.last_bar ? clock(new Date(new Date(data.last_bar.timestamp).getTime() + 60000).toISOString()) : '—'} ET</span></div>
+      <div className="price mono">{data.live_quote_fresh && data.live_quote ? dollars(data.live_quote.price) : data.last_bar ? dollars(data.last_bar.close) : '—'}<span>{data.live_quote_fresh && data.live_quote ? `Trade ${clock(data.live_quote.timestamp)} ET` : 'Last completed candle'}</span></div></div>
+      <PriceChart bars={data.bars} forming={data.forming_candle}/><div className="chart-sampling-note">{data.forming_candle ? "Forming candle uses sampled trades; official OHLC replaces it at close." : "Waiting for a fresh trade to form the current candle."} Signals use completed candles.</div><div className="chart-footer"><span><span className="dot"/>{data.provider}</span><span>Bar close {data.last_bar ? clock(new Date(new Date(data.last_bar.timestamp).getTime() + 60000).toISOString()) : '—'} ET</span></div>
     </section>
     <section className="panel bias-panel"><div className="panel-head"><h2>Market bias</h2><span className={`tag ${noFreshSignal ? 'warning' : ''}`}>{noFreshSignal ? 'Stale candle' : 'Closed 1m'}</span></div>
       <div className={`bias-verdict ${neutral ? 'warning' : b.direction === 'long' ? 'positive' : b.direction === 'short' ? 'negative' : ''}`}>
@@ -317,7 +323,7 @@ function App() {
     <main id="main"><div className="page-heading"><div><p className="eyebrow">{new Date(tick).toLocaleDateString('en-US', {timeZone: 'America/New_York', month: 'long', day: 'numeric', year: 'numeric'})} <span>·</span> {clock(new Date(tick).toISOString())} ET</p><h1>{tab === 'Overview' ? 'Trading overview' : tab === 'Strategy' ? 'Strategy settings' : tab === 'Backtests' ? 'Strategy lab' : 'Engine activity'}</h1></div><div className="bot-controls">{controls}</div></div>
     {message && <div className="toast" role="status"><Activity size={17}/><span>{message}</span><button className="text-button" onClick={() => setMessage('')}>Dismiss</button></div>}
     {!data ? <section className="panel empty-state"><RefreshCw size={24}/><p>Loading engine state…</p></section> : <>
-      <div className={`status-strip ${data.error || stale ? 'attention' : ''}`}><div><span className={`status-dot ${data.paused || stale ? 'idle' : ''}`}/><strong>{stale ? 'Engine offline' : data.paused ? 'Bot paused' : 'Bot running'}</strong><span className="status-description">{data.error || (stale ? 'Check the engine service. Broker exposure may still exist.' : data.paused ? data.pause_reason : 'Automatic entries enabled. Exits managed continuously.')}</span></div><span className="small mono">SPY · 0DTE</span></div>
+      <div className={`status-strip ${data.error || stale || !data.connected ? 'attention' : ''}`}><div><span className={`status-dot ${data.paused || stale || !data.connected ? 'idle' : ''}`}/><strong>{stale ? 'Engine offline' : data.paused ? 'Bot paused' : !data.connected ? 'Waiting for data' : 'Bot running'}</strong><span className="status-description">{data.error || (stale ? 'Check the engine service. Broker exposure may still exist.' : data.paused ? data.pause_reason : !data.connected ? 'Market data unavailable. Entries blocked; reconnecting.' : 'Automatic entries enabled. Exits managed continuously.')}</span></div><span className="small mono">SPY · 0DTE</span></div>
       {data.feed_quality !== 'real' && <div className="feed-notice"><CircleHelp size={15}/><span>{data.feed_quality === 'unconfigured' ? 'Market data is not configured.' : 'Development feed — indicative or limited coverage. Paper results do not validate scalping performance.'}</span></div>}
       {tab === 'Overview' ? <Overview data={data}/> : tab === 'Strategy' ? <Strategy data={data} busy={busy || pendingId != null} save={async settings => {
         setBusy(true); const id = requestId(); try {await request('/api/settings', {method: 'PUT', body: JSON.stringify({id, expected_version: data.settings_revision, settings})}, csrf); setPendingId(id); announce('Settings queued — waiting for engine validation.');} catch(e) {announce((e as Error).message); throw e;} finally {setBusy(false);}

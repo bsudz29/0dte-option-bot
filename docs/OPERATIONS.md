@@ -69,7 +69,7 @@ with the updated environment (on the Mac, prefix `DOCKER_CONTEXT=desktop-linux`)
 Docker's Restart button does not reload changes to `.env`. Verify quote timestamps
 during market hours and observe several paper orders before treating this feed as
 validated. This adapter calls only `get_equity_historicals`, `get_option_chains`,
-`get_option_instruments`, and `get_option_quotes`. Runtime account/order tools from
+`get_option_instruments`, `get_option_quotes`, and `get_equity_quotes`. Runtime account/order tools from
 Robinhood are never used. If renewal needs interaction, entries halt; existing bot
 positions can use fresh Alpaca quotes for closing management. No silent entry-feed swap.
 
@@ -108,3 +108,17 @@ memory headroom during warmup and a backtest, test tailnet access on a phone, an
 graceful closing in a dedicated paper account during market hours. Docker health checks
 show process heartbeat/API reachability; the dashboard separately reports broker/data
 health. Never infer profitability from an infrastructure smoke test.
+
+### Chart freshness and reconnects
+
+The current translucent candle is sampled from timestamped SPY trades (~2s polling plus
+2s dashboard delivery). Its open/high/low are sampled observations, not full-tape OHLC;
+no volume is inferred. Official completed candles replace it and exclusively drive bias
+and entry signals. Stale trade samples (>15s) disappear. Last completed-bar time stays
+visible separately from the latest trade price.
+
+Robinhood data calls time out after 20s and the next read opens a fresh OAuth session.
+The engine also cancels historical requests lasting over 45s, marks the feed disconnected,
+and retries. Inspect the last bar time as well as heartbeat: a healthy heartbeat alone
+does not establish a fresh market feed. An OAuth expiration requiring consent still needs
+`robinhood-login`; never paste tokens into logs or GitHub.

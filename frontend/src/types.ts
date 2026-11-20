@@ -23,6 +23,9 @@ export type Settings = {
   quote_max_age_seconds: number;
 };
 export type Bar = {timestamp: string; open: number; high: number; low: number; close: number; volume: number};
+export type SpotQuote = {price: number; timestamp: string; source: string; quality: string};
+export type FormingCandle = {timestamp: string; open: number; high: number; low: number;
+  close: number; updated_at: string; observations: number; origin: 'sampled_trades'};
 export type Bias = {
   direction: 'long' | 'short' | 'flat'; conviction: number; trend_level: number;
   momentum_label: string; vwap_label: string; ema_stack: string; ready: boolean;
@@ -54,6 +57,8 @@ export type Snapshot = {
   position_quote_age_seconds: number | null; position_quote_stale: boolean;
   provider: string; feed_quality: string; connected: boolean; reconciled: boolean;
   error: string | null; skip_reason: string; heartbeat: string | null; engine_stale: boolean;
+  live_quote: SpotQuote | null; forming_candle: FormingCandle | null;
+  live_quote_fresh: boolean; live_quote_age_seconds: number | null; live_quote_error: string | null;
   last_bar: Bar | null; bars: Bar[]; bias: Bias; commands: Command[];
   entry_alignment: EntryAlignment; market_bar_age_seconds: number | null; market_bar_stale: boolean;
   trades: {payload: Trade}[]; jobs: Job[]; backtest_allowed: boolean; backtest_reason: string;

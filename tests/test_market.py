@@ -55,7 +55,8 @@ async def test_mcp_contexts_exit_in_their_own_connection_task(tmp_path, monkeypa
         yield None, None, None
         assert owner is asyncio.current_task()
     class Session:
-        def __init__(self, *_):
+        def __init__(self, *_, **kwargs):
+            assert kwargs["read_timeout_seconds"].total_seconds() > 0
             self.owner = None
         async def __aenter__(self):
             self.owner = asyncio.current_task()
@@ -74,3 +75,83 @@ async def test_mcp_contexts_exit_in_their_own_connection_task(tmp_path, monkeypa
     assert provider.session is not None
     await provider.close()
     assert provider.connection_error is None
+
+
+async def test_latest_trade_uses_explicit_alpaca_feed(at):
+    async def handler(request):
+        assert request.url.path.endswith('/stocks/SPY/trades/latest')
+        assert request.url.params['feed'] == 'iex'
+        return httpx.Response(200, json={'trade': {'p': 715.2, 't': at.isoformat()}})
+    provider = AlpacaData('key', 'secret', transport=httpx.MockTransport(handler))
+    quote = await provider.spot_quote()
+    assert quote.price == 715.2 and quote.timestamp == at and quote.quality == 'limited'
+    await provider.close()
+
+
+async def test_robinhood_latest_trade_selects_newest_regular_or_extended_timestamp(tmp_path, at):
+    provider = RobinhoodData(tmp_path)
+    async def call(name, arguments):
+        assert name == 'get_equity_quotes' and arguments == {'symbols': ['SPY']}
+        return {'results': [{'quote': {'symbol': 'SPY', 'has_traded': True,
+            'last_trade_price': '715', 'venue_last_trade_time': (at-timedelta(hours=1)).isoformat(),
+            'last_non_reg_trade_price': '716', 'venue_last_non_reg_trade_time': at.isoformat()}}]}
+    provider.call = call
+    quote = await provider.spot_quote()
+    assert quote.price == 716 and quote.timestamp == at
+
+
+async def test_rpc_timeout_discards_session_and_next_read_reconnects(tmp_path, monkeypatch):
+    import zero_dte.market as market
+    sessions = []
+    @asynccontextmanager
+    async def streams(*args, **kwargs):
+        yield None, None, None
+    class Session:
+        def __init__(self, *args, **kwargs):
+            sessions.append(self)
+        async def __aenter__(self):
+            return self
+        async def __aexit__(self, *args):
+            pass
+        async def initialize(self):
+            pass
+        async def list_tools(self, cursor=None):
+            return SimpleNamespace(tools=[SimpleNamespace(name=n) for n in RobinhoodData.ALLOWED], nextCursor=None)
+        async def call_tool(self, name, arguments, **kwargs):
+            assert kwargs['read_timeout_seconds'].total_seconds() == .02
+            if self is sessions[0]:
+                await asyncio.Event().wait()
+            return SimpleNamespace(isError=False, structuredContent={'data': {'results': []}})
+    monkeypatch.setattr(market, 'streamable_http_client', streams)
+    monkeypatch.setattr(market, 'ClientSession', Session)
+    provider = RobinhoodData(tmp_path)
+    provider.RPC_TIMEOUT = .02
+    with pytest.raises(RuntimeError, match='TimeoutError.*reconnecting'):
+        await provider.call('get_equity_quotes', {})
+    assert provider.session is None
+    assert await provider.call('get_equity_quotes', {}) == {'results': []}
+    assert len(sessions) == 2
+    await provider._invalidate(sessions[0])
+    assert provider.session is sessions[1]
+    await provider.close()
+
+
+async def test_initial_connection_failure_can_be_retried(tmp_path, monkeypatch):
+    provider = RobinhoodData(tmp_path)
+    count = 0
+    async def connection():
+        nonlocal count
+        count += 1
+        if count == 1:
+            provider.connection_error = 'simulated startup failure'
+            provider.ready.set()
+            return
+        provider.session = object()
+        provider.ready.set()
+        await provider.finished.wait()
+    monkeypatch.setattr(provider, '_connection', connection)
+    with pytest.raises(RuntimeError, match='startup failure'):
+        await provider.start()
+    await provider.start()
+    assert count == 2 and provider.session is not None
+    await provider.close()

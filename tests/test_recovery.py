@@ -88,3 +88,33 @@ async def test_slow_bar_fetch_does_not_block_closing_or_shutdown(tmp_path, at, c
     engine = await asyncio.wait_for(task, 3)
     assert engine.state.position is None
     assert any(o.side == "sell" for o in broker.orders.values())
+
+
+async def test_hung_bar_request_is_cancelled_and_feed_recovers(tmp_path):
+    store, broker, stop = Store(tmp_path), ReplayBroker(), asyncio.Event()
+    class RecoveringData:
+        name, quality = 'recovery fixture', 'real'
+        reads, resets = 0, 0
+        async def bars(self, *_):
+            self.reads += 1
+            if self.reads == 1:
+                await asyncio.Event().wait()
+            stop.set()
+            return []
+        async def reset(self):
+            self.resets += 1
+        async def quotes(self, *_):
+            return {}
+    provider = RecoveringData()
+    # Advance the loop quickly; the watchdog immediately schedules a fresh read.
+    import zero_dte.engine as module
+    original_sleep = module.asyncio.sleep
+    async def fast_sleep(_):
+        await original_sleep(.01)
+    from unittest.mock import patch
+    with patch.object(module.asyncio, 'sleep', fast_sleep):
+        engine = await asyncio.wait_for(run_engine(store, broker, provider, stop,
+            bar_request_timeout_seconds=.02), 3)
+    assert provider.resets == 1 and provider.reads == 2
+    assert engine.state.market_data_received_at is not None
+    assert not broker.orders

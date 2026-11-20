@@ -50,6 +50,22 @@ test('conflicting original bias is blocked, aligned bias passes, and stale data 
   await expect(panel.getByText('Stale candle', {exact: true})).toBeVisible();
 });
 
+test('forming trade samples move the chart without changing closed-candle bias', async ({page}) => {
+  await signIn(page);
+  await page.request.post('/__test/bias-case', {data: {case: 'aligned'}});
+  await page.request.post('/__test/live-quote', {data: {price: 718.25}});
+  await expect(page.locator('.price')).toContainText('$718.25', {timeout: 10000});
+  await expect(page.getByText('Forming · sampled trades', {exact: true})).toBeVisible();
+  await expect(page.locator('.chart-readout')).toContainText('C 718.25');
+  const bias = await page.locator('.indicator-reference').innerText();
+  await page.request.post('/__test/live-quote', {data: {price: 717.75}});
+  await expect(page.locator('.price')).toContainText('$717.75', {timeout: 10000});
+  await expect(page.locator('.chart-readout')).toContainText('C 717.75');
+  expect(await page.locator('.indicator-reference').innerText()).toBe(bias);
+  await expect(page.locator('.chart-sampling-note')).toContainText('Signals use completed candles');
+  await page.screenshot({path: '../artifacts/forming-candle.png'});
+});
+
 test('open position retains exit settings across edits and browser reload', async ({page}) => {
   await signIn(page);
   await page.request.post('/__test/position');

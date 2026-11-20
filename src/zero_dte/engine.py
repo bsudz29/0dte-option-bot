@@ -14,10 +14,12 @@ from .indicator import BiasIndicator
 from .models import (
     Bar,
     Contract,
+    FormingCandle,
     Order,
     Position,
     Quote,
     Settings,
+    SpotQuote,
     money,
     now_utc,
     tick_price,
@@ -36,6 +38,8 @@ class Engine:
         self.allow_indicative = allow_indicative
         self.state.reconciled = False
         self.state.connected = False
+        self.state.live_quote = None
+        self.state.forming_candle = None
         if self.indicator.bars:
             self.state.bias = self.indicator.current_bias()
         if self.state.entry_policy_version == 0:
@@ -52,6 +56,32 @@ class Engine:
 
     def persist(self, *, trade=None):
         self.store.save(self.state, self.indicator.dump(), trade=trade)
+
+    def observe_spot(self, quote: SpotQuote, at: datetime):
+        """Display-only sampled candle. Never advance indicators or evaluate an entry here."""
+        s = self.state
+        age = (at-quote.timestamp).total_seconds()
+        if not 0 <= age <= 15:
+            s.live_quote_error = "Underlying last trade is stale or future-dated"
+            return
+        if s.live_quote and quote.timestamp < s.live_quote.timestamp:
+            return
+        if s.live_quote and quote == s.live_quote:
+            s.live_quote_error = None
+            return
+        s.live_quote, s.live_quote_error = quote, None
+        minute = quote.timestamp.replace(second=0, microsecond=0)
+        if s.last_bar and minute <= s.last_bar.timestamp:
+            return
+        candle = s.forming_candle
+        if candle and candle.timestamp == minute:
+            candle.high, candle.low = max(candle.high, quote.price), min(candle.low, quote.price)
+            candle.close, candle.updated_at = quote.price, quote.timestamp
+            candle.observations += 1
+        else:
+            s.forming_candle = FormingCandle(timestamp=minute, open=quote.price, high=quote.price,
+                                            low=quote.price, close=quote.price,
+                                            updated_at=quote.timestamp)
 
     def roll_session(self, at: datetime):
         day = at.astimezone(ET).date().isoformat()
@@ -273,6 +303,8 @@ class Engine:
         previous = s.last_bar
         s.bias = self.indicator.update(bar)
         s.last_bar = bar
+        if s.forming_candle and s.forming_candle.timestamp <= bar.timestamp:
+            s.forming_candle = None
         s.bars = (s.bars + [bar])[-360:]
         alignment = entry_alignment(s.bias, bar)
         signal = qualifying(s.settings, s.bias, bar, previous)
@@ -351,7 +383,7 @@ class Engine:
 
 
 async def run_engine(store: Store, broker: Broker, provider, stop: asyncio.Event,
-                     *, fallback=None, allow_indicative=False):
+                     *, fallback=None, allow_indicative=False, bar_request_timeout_seconds=45):
     engine = Engine(store, broker, allow_indicative=allow_indicative)
     s = engine.state
     s.provider, s.feed_quality = provider.name, provider.quality
@@ -360,6 +392,8 @@ async def run_engine(store: Store, broker: Broker, provider, stop: asyncio.Event
     bars_task: asyncio.Task | None = None
     bars_revision = s.settings_revision
     contracts_task: asyncio.Task | None = None
+    live_task: asyncio.Task | None = None
+    last_live = now_utc()-timedelta(days=1)
     exiting = False
     shutdown_deadline = None
     engine.persist()
@@ -380,6 +414,17 @@ async def run_engine(store: Store, broker: Broker, provider, stop: asyncio.Event
                     s.error = f"{type(error).__name__}: broker reconciliation required"
                     log.error("Broker reconciliation failed (%s)", type(error).__name__)
                 last_reconcile = at
+            if (bars_task and not bars_task.done() and s.market_data_requested_at
+                and (at-s.market_data_requested_at).total_seconds() > bar_request_timeout_seconds):
+                bars_task.cancel()
+                await asyncio.gather(bars_task, return_exceptions=True)
+                bars_task = None
+                last_bars = at-timedelta(seconds=10)
+                s.connected = False
+                s.error = "Market-data request timed out; reconnecting"
+                store.event("market_data_timeout", {"timeout_seconds": bar_request_timeout_seconds})
+                if hasattr(provider, "reset"):
+                    await provider.reset()
             symbols = [s.position.contract.symbol] if s.position else []
             quotes = {}
             # Exits never wait for a historical warmup or chain scan.
@@ -394,6 +439,22 @@ async def run_engine(store: Store, broker: Broker, provider, stop: asyncio.Event
                 for q in quotes.values():
                     store.record("quote", q.model_dump(mode="json"))
             await engine.manage(quotes, now_utc())
+            if live_task and live_task.done():
+                try:
+                    engine.observe_spot(live_task.result(), now_utc())
+                except Exception as error:
+                    s.live_quote_error = f"Live price unavailable ({type(error).__name__})"
+                finally:
+                    live_task = None
+            local = at.astimezone(ET)
+            minute = local.hour*60+local.minute
+            live_session = local.weekday() < 5 and (
+                240 <= minute < 1200 if s.settings.extended_hours else 570 <= minute < 960
+            )
+            if (not exiting and live_session and live_task is None and hasattr(provider, "spot_quote")
+                and (at-last_live).total_seconds() >= 2):
+                live_task = asyncio.create_task(asyncio.wait_for(provider.spot_quote(), timeout=30))
+                last_live = at
             if contracts_task and contracts_task.done():
                 try:
                     contracts = contracts_task.result()
@@ -405,6 +466,7 @@ async def run_engine(store: Store, broker: Broker, provider, stop: asyncio.Event
             if bars_task and bars_task.done():
                 try:
                     bars = bars_task.result() if bars_revision == s.settings_revision else []
+                    s.market_data_received_at = now_utc()
                     s.connected = True
                     if bars:
                         spot = bars[-1].close
@@ -433,6 +495,7 @@ async def run_engine(store: Store, broker: Broker, provider, stop: asyncio.Event
                     s.last_bar.timestamp if s.last_bar else None, at
                 ))
                 bars_revision = s.settings_revision
+                s.market_data_requested_at = at
                 last_bars = at
             s.heartbeat = now_utc()
             if s.error and s.reconciled and s.connected and not s.position:
@@ -454,8 +517,8 @@ async def run_engine(store: Store, broker: Broker, provider, stop: asyncio.Event
         if at.minute % 15 == 0:
             store.prune()
         await asyncio.sleep(1)
-    for task in (bars_task, contracts_task):
+    for task in (bars_task, contracts_task, live_task):
         if task:
             task.cancel()
-    await asyncio.gather(*(t for t in (bars_task, contracts_task) if t), return_exceptions=True)
+    await asyncio.gather(*(t for t in (bars_task, contracts_task, live_task) if t), return_exceptions=True)
     return engine

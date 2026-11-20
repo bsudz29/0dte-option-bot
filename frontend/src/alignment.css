@@ -13,3 +13,5 @@
 .chart-panel>.chart-wrap{flex:1;display:flex;flex-direction:column}
 .chart-panel canvas{flex:1;min-height:243px}
 @media(max-width:760px){.bias-panel>.indicator-reference,.bias-panel>.alignment-details{grid-column:1/-1}.bias-verdict strong{font-size:21px}.indicator-reference{padding:0 18px 14px}.alignment-details{padding:0 18px}.alignment-setting{padding-left:18px;padding-right:18px}}
+
+.chart-sampling-note{padding:0 24px 12px;color:var(--muted,#97a7a1);font-size:12px;line-height:1.5}.chart-readout{flex-wrap:wrap}.chart-footer{flex-wrap:wrap;gap:8px}

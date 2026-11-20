@@ -161,7 +161,15 @@ def create_app(directory: str | Path | None = None, *, password: str | None = No
             state.position and state.position.last_quote_at
         ) else None
         bar_age = max(0, (now_utc() - state.last_bar.available_at).total_seconds()) if state.last_bar else None
+        live_age = (now_utc()-state.live_quote.timestamp).total_seconds() if state.live_quote else None
+        live_fresh = live_age is not None and 0 <= live_age <= 15
+        forming = state.forming_candle
+        if (not live_fresh or forming is None or forming.timestamp != now_utc().replace(second=0, microsecond=0)
+            or (state.last_bar and forming.timestamp <= state.last_bar.timestamp)):
+            forming = None
         return {**state.model_dump(mode="json"), "equity": state.equity, "day_pnl": state.day_pnl,
+                "live_quote_fresh": live_fresh, "live_quote_age_seconds": live_age,
+                "forming_candle": forming.model_dump(mode="json") if forming else None,
                 "entry_alignment": entry_alignment(state.bias, state.last_bar).model_dump(mode="json"),
                 "market_bar_age_seconds": bar_age, "market_bar_stale": bar_age is None or bar_age > 90,
                 "unrealized": state.unrealized, "engine_stale": stale,

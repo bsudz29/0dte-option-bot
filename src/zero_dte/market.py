@@ -14,7 +14,7 @@ from mcp.client.auth import OAuthClientProvider
 from mcp.client.streamable_http import streamable_http_client
 from mcp.shared.auth import OAuthClientInformationFull, OAuthClientMetadata, OAuthToken
 
-from .models import Bar, Contract, Quote, now_utc
+from .models import Bar, Contract, Quote, SpotQuote, now_utc
 from .rules import ET
 
 
@@ -24,6 +24,7 @@ class MarketDataProvider(Protocol):
     async def bars(self, since: datetime | None, at: datetime) -> list[Bar]: ...
     async def contracts(self, spot: float, at: datetime) -> list[Contract]: ...
     async def quotes(self, symbols: list[str]) -> dict[str, Quote]: ...
+    async def spot_quote(self) -> SpotQuote: ...
     async def close(self) -> None: ...
 
 
@@ -47,6 +48,14 @@ class AlpacaData:
 
     async def close(self):
         await self.client.aclose()
+
+    async def spot_quote(self):
+        response = await self.client.get("https://data.alpaca.markets/v2/stocks/SPY/trades/latest",
+                                         params={"feed": self.stock_feed})
+        response.raise_for_status()
+        trade = response.json()["trade"]
+        return SpotQuote(price=trade["p"], timestamp=trade["t"], source=self.name,
+                         quality="real" if self.stock_feed == "sip" else "limited")
 
     async def bars(self, since, at):
         # Ten calendar days warm EMA/ATR while memory stays bounded.
@@ -145,7 +154,9 @@ class FileTokenStorage:
 class RobinhoodData:
     name, quality = "Robinhood MCP", "real"
     ALLOWED = frozenset({"get_equity_historicals", "get_option_chains",
-                         "get_option_instruments", "get_option_quotes"})
+                         "get_option_instruments", "get_option_quotes", "get_equity_quotes"})
+    RPC_TIMEOUT = 20.0
+    CLOSE_TIMEOUT = 3.0
 
     def __init__(self, directory: Path, *, redirect_handler=None, callback_handler=None):
         self.directory = directory
@@ -156,6 +167,9 @@ class RobinhoodData:
         self.finished = asyncio.Event()
         self.connection_task: asyncio.Task | None = None
         self.connection_error: str | None = None
+        self.connection_lock = asyncio.Lock()
+        self.closed = False
+        self.interactive = redirect_handler is not None or callback_handler is not None
 
         async def login_required(*_):
             raise RuntimeError("Robinhood needs its own login: run zero-dte robinhood-login")
@@ -175,11 +189,25 @@ class RobinhoodData:
         )
 
     async def start(self):
-        if self.connection_task is None:
-            self.connection_task = asyncio.create_task(self._connection())
-        await self.ready.wait()
-        if self.connection_error:
-            raise RuntimeError(self.connection_error)
+        async with self.connection_lock:
+            if self.closed:
+                raise RuntimeError("Robinhood provider is closed")
+            if self.session is not None and self.connection_task and not self.connection_task.done():
+                return
+            if self.connection_task is None or self.connection_task.done():
+                self.stack = AsyncExitStack()
+                self.ready, self.finished = asyncio.Event(), asyncio.Event()
+                self.connection_error = None
+                self.connection_task = asyncio.create_task(self._connection())
+            try:
+                # A browser login can take several minutes; normal runtime connects cannot.
+                async with asyncio.timeout(380 if self.interactive else self.RPC_TIMEOUT + 10):
+                    await self.ready.wait()
+                if self.connection_error or self.session is None:
+                    raise RuntimeError(self.connection_error or "Robinhood connection unavailable")
+            except BaseException:
+                await self._disconnect_locked()
+                raise
 
     async def _connection(self):
         # AnyIO task-group contexts must enter/exit in the same task, even when callers
@@ -193,7 +221,9 @@ class RobinhoodData:
                     streamable_http_client(self.url, http_client=client)
                 )
                 self.session = await self.stack.enter_async_context(
-                    ClientSession(streams[0], streams[1])
+                    ClientSession(streams[0], streams[1], read_timeout_seconds=timedelta(
+                        seconds=360 if self.interactive else self.RPC_TIMEOUT
+                    ))
                 )
                 await self.session.initialize()
                 names, cursor = set(), None
@@ -214,16 +244,49 @@ class RobinhoodData:
             self.ready.set()
 
     async def close(self):
+        async with self.connection_lock:
+            self.closed = True
+            await self._disconnect_locked()
+
+    async def _disconnect_locked(self):
         self.finished.set()
         if self.connection_task:
-            await self.connection_task
+            task = self.connection_task
+            try:
+                await asyncio.wait_for(asyncio.shield(task), self.CLOSE_TIMEOUT)
+            except TimeoutError:
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+            finally:
+                self.connection_task = None
+                self.session = None
+
+    async def reset(self):
+        """Discard an unhealthy session. The next read authenticates/reconnects normally."""
+        async with self.connection_lock:
+            await self._disconnect_locked()
+
+    async def _invalidate(self, session):
+        async with self.connection_lock:
+            # An older failed read must not close a connection already replaced by another caller.
+            if session is not None and self.session is session:
+                await self._disconnect_locked()
 
     async def call(self, name: str, arguments: dict) -> dict:
         if name not in self.ALLOWED:
             raise ValueError("Robinhood trading/account tools are disabled in this adapter")
-        if self.session is None:
-            await self.start()
-        result = await self.session.call_tool(name, arguments)  # type: ignore[union-attr]
+        await self.start()
+        session = self.session
+        try:
+            # The SDK's default request timeout is None. An HTTP timeout alone does not
+            # bound waiting for an MCP response on a still-open SSE connection.
+            async with asyncio.timeout(self.RPC_TIMEOUT):
+                result = await session.call_tool(name, arguments, read_timeout_seconds=timedelta(
+                    seconds=self.RPC_TIMEOUT
+                ))
+        except Exception as error:
+            await self._invalidate(session)
+            raise RuntimeError(f"Robinhood data request failed ({type(error).__name__}); reconnecting") from None
         if result.isError:
             raise RuntimeError(f"Robinhood read-only tool failed: {name}")
         raw = result.structuredContent
@@ -249,6 +312,24 @@ class RobinhoodData:
                                           close=b["close_price"], volume=b["volume"]))
             start = end
         return sorted({b.timestamp: b for b in result}.values(), key=lambda b: b.timestamp)
+
+    async def spot_quote(self):
+        raw = await self.call("get_equity_quotes", {"symbols": ["SPY"]})
+        candidates = []
+        for result in raw.get("results") or []:
+            quote = result.get("quote") if result else None
+            if not quote or quote.get("symbol") != "SPY" or not quote.get("has_traded"):
+                continue
+            for price_field, time_field in (
+                ("last_trade_price", "venue_last_trade_time"),
+                ("last_non_reg_trade_price", "venue_last_non_reg_trade_time"),
+            ):
+                if quote.get(price_field) and quote.get(time_field) and float(quote[price_field]) > 0:
+                    candidates.append(SpotQuote(price=quote[price_field], timestamp=quote[time_field],
+                                                 source=self.name))
+        if not candidates:
+            raise RuntimeError("No timestamped SPY trade is available")
+        return max(candidates, key=lambda quote: quote.timestamp)
 
     async def contracts(self, spot, at):
         day = at.astimezone(ET).date()
