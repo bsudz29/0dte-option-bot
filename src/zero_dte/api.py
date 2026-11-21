@@ -196,6 +196,7 @@ def create_app(directory: str | Path | None = None, *, password: str | None = No
                 "position_quote_stale": bool(state.position and (quote_age is None or quote_age >
                     state.position.settings.quote_max_age_seconds)),
                 "commands": store.recent("commands", 12),
+                "activity_events": store.recent("events", 100),
                 "trades": store.recent("trades", 100), "jobs": store.recent("jobs", 10)}
 
     @app.get("/api/status", dependencies=[Depends(authenticate)])

@@ -89,11 +89,14 @@ class Store:
                 db.execute("INSERT OR IGNORE INTO trades VALUES(?,?,?)",
                            (trade["id"], json_text(trade), stamp))
 
-    def event(self, kind: str, payload: dict):
+    def event(self, kind: str, payload: dict, *, busy_timeout_ms: int = 5000):
+        if not 0 <= busy_timeout_ms <= 5000:
+            raise ValueError("Event busy timeout must be between 0 and 5000 milliseconds")
         with self.connection() as db:
+            db.execute(f"PRAGMA busy_timeout={int(busy_timeout_ms)}")
             db.execute("INSERT INTO events(kind,payload,created_at) VALUES(?,?,?)",
                        (kind, json_text(payload), now_utc().isoformat()))
-            db.execute("DELETE FROM events WHERE id < (SELECT max(id)-5000 FROM events)")
+            db.execute("DELETE FROM events WHERE id <= (SELECT max(id)-5000 FROM events)")
 
     def command(self, identifier: str, kind: str, payload: dict) -> dict:
         stamp = now_utc().isoformat()

@@ -1,5 +1,6 @@
 """Isolated browser fixture. Never imported by production entrypoints."""
 import asyncio
+import json
 import math
 import tempfile
 import uuid
@@ -8,8 +9,9 @@ from datetime import timedelta
 from pathlib import Path
 
 from zero_dte.api import create_app
+from zero_dte.backtest import ReplayStore
 from zero_dte.broker import ReplayBroker
-from zero_dte.engine import Engine
+from zero_dte.engine import Engine, EntrySetup
 from zero_dte.models import (
     AlertStatus,
     Bar,
@@ -19,6 +21,7 @@ from zero_dte.models import (
     EntryResearch,
     NotificationEvent,
     Position,
+    Quote,
     SpotQuote,
     now_utc,
 )
@@ -83,6 +86,48 @@ async def lifespan(_):
 
 
 app.router.lifespan_context = lifespan
+
+
+@app.post("/__test/entry-activity")
+async def entry_activity(body: dict):
+    store = app.state.store
+    with store.connection() as db:
+        db.execute("DELETE FROM events WHERE kind IN ('contract_evaluation','entry_decision')")
+        db.execute("DELETE FROM jobs WHERE id='evaluation-fixture'")
+    s.entry_diagnostics_health = {"queued": 0, "failed": 0, "dropped": 0}
+    if not body["seed"]:
+        engine.persist()
+        return {}
+    at = now_utc()
+    day = at.astimezone(ET).date()
+    def setup(symbol):
+        bar = Bar(symbol=symbol, timestamp=at.replace(second=0,microsecond=0)-timedelta(minutes=1),
+                  open=100, high=101, low=99, close=100, volume=200)
+        return EntrySetup(bar=bar, signal_id=f"fixture-{symbol}", conviction=4,
+                          direction="long", config_version=s.config_version)
+    contracts = [Contract(underlying="SPY", kind="call", expiration=day, strike=strike,
+        symbol=f"SPY{day:%y%m%d}C{int(strike*1000):08d}") for strike in (100,101,102,125)]
+    quotes = {c.symbol: Quote(symbol=c.symbol, timestamp=at-timedelta(seconds=2),
+        bid=bid, ask=ask, bid_size=4, ask_size=3) for c,bid,ask in
+        [(contracts[0],.03,.10),(contracts[1],.49,.50)]}
+    spy = setup("SPY")
+    engine.evaluate_setup(spy, at, contracts, quotes)
+    engine.entry_decision(spy, at, "ranking", "blocked", "Another market ranked first for this minute.", contracts[1].symbol)
+    qqq = contracts[0].model_copy(update={"symbol":contracts[0].symbol.replace("SPY","QQQ"), "underlying":"QQQ"})
+    engine.evaluate_setup(setup("QQQ"), at, [qqq], {})
+    engine.entry_decision(setup("IWM"), at, "quote_fetch", "unavailable", "Option quotes were unavailable.")
+    s.entry_diagnostics_health = {"queued":0,"failed":1,"dropped":2}
+    engine.persist()
+    replay = ReplayStore()
+    for event in store.recent("events",100):
+        replay.event(event["kind"], event["payload"])
+    report = {"mode":"SIGNALS_ONLY", "source":"Replay fixture", "note":"Browser test inputs.",
+        "signals":3,"trade_count":0,"pnl":None,"max_drawdown":None,"win_rate":None,
+        "coverage":{"bars":3,"quotes":2,"gaps":1},"contract_evaluations":replay.contract_evaluations}
+    with store.connection() as db:
+        db.execute("INSERT INTO jobs VALUES(?,?,?,'completed',?,?,?)", ("evaluation-fixture",
+            "evaluation-fixture.jsonl", "{}", json.dumps(report), at.isoformat(), at.isoformat()))
+    return {"cheapest":contracts[0].symbol,"tightest":contracts[1].symbol}
 
 
 @app.post("/__test/delivery")

@@ -255,3 +255,38 @@ for saved configurations and replay comparisons. The operator's active paper set
 use the unlimited value; the daily loss trigger remains active and its halt persists
 through restart. Cooldown, session hours, signal checks, premium/spread filters, and
 one-position-at-a-time restrictions continue to apply.
+
+### Entry selection diagnostics
+
+Activity → Entry decisions shows contract evaluations and the later decisions that
+can prevent a selected contract from becoming an order: discovery, quote retrieval,
+entry rules, cross-market ranking, broker checks, and submission. Selected does not
+mean filled. Entry attempts carry a stable signal/candle identity, ET display times,
+configuration version, data provider, and the exact limits used at evaluation.
+
+`evaluate_contracts()` returns the selection and a bounded summary; `choose_contract()`
+retains its existing selection-only interface. Contract ranking, risk thresholds, and
+quote-quality policy are unchanged. Identical repeated contract records are excluded
+and counted separately; rejected_count counts each eligible contract record only once,
+while rejection_counts includes every applicable failed check. Those counts can overlap.
+Metadata exclusions are separate from quote/risk rejection counts.
+
+The cheapest fresh executable premium uses tick-rounded contract cost. The tightest
+spread within budget uses the absolute spread among fresh executable quotes meeting
+both premium and cash limits, including estimated fees for cash. Either example can
+still fail another check. Each minimum names its contract; examples are bounded to
+three nearest eligible records. Missing, stale, future, crossed, zero-bid, and zero-size
+quotes remain distinct and do not contribute to financial minima.
+
+Production uses a 128-event background queue to call `store.event()` outside the
+entry path, with a 50ms SQLite busy timeout. Failed/dropped counters are visible in
+Activity and reset with the engine. The two-second shutdown deadline bounds queue
+draining; an already running disk operation may finish later and its outcome can be
+unconfirmed. These diagnostics are best effort. Mandatory order intents, positions,
+and fills remain transactional and are not routed through this queue.
+
+SQLite retains the newest 5,000 event IDs across all event types. The dashboard shows
+entry records found among the latest 100 events, with market/stage/outcome filters.
+This is count-based retention, not the separate 14-day gzip recording policy. Event
+write failures or overflow can make history incomplete; the warning must be considered
+when interpreting rejection rates.

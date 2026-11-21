@@ -188,6 +188,9 @@ An open position can show its underlying signal-candle close as an entry spot gu
 Optional headless fill, halt, and reconciliation alerts are configured privately in
 `.env`; see [operations](docs/OPERATIONS.md#webhook-alerts).
 Activity shows delivery health and offers opt-in browser chimes with volume control.
+Activity → Entry decisions explains contract rejections and later entry checks, with
+market/stage filters and the limits used at the time. Reports distinguish overlapping
+failed checks from the number of rejected contracts; see [diagnostics](docs/OPERATIONS.md#entry-selection-diagnostics).
 Selected contracts also record research-only Delta/IV estimates and their sampled
 inputs. These estimates never change selection or trading permissions; see
 [model assumptions and limitations](docs/GREEKS.md).

@@ -6,6 +6,7 @@ import type { Report, Settings, Snapshot, Symbol } from './types';
 import './style.css';
 import { MarketChart } from './PriceChart';
 import { AlertPanel, useBrowserSound } from './Alerts';
+import { EntryActivity, ReplayEvaluations } from './EntryActivity';
 import './secondary.css';
 
 const dollars = (n: number | null | undefined) => n == null ? '—' : new Intl.NumberFormat('en-US', {
@@ -254,6 +255,7 @@ function Backtests({data, csrf, announce}: {data: Snapshot; csrf: string; announ
         {job.result && 'error' in job.result ? <p className="error-text report-note">{job.result.error}</p> : result ? <>
           <div className="report-metrics"><div><span>Options P&L</span><strong className="mono">{dollars(result.pnl)}</strong></div><div><span>Maximum drawdown</span><strong className="mono">{dollars(result.max_drawdown)}</strong></div><div><span>Signals / trades</span><strong className="mono">{result.signals} / {result.trade_count}</strong></div><div><span>Win rate</span><strong className="mono">{result.win_rate == null ? '—' : `${result.win_rate.toFixed(1)}%`}</strong></div></div>
           <div className="report-note"><span className="tag">{result.mode.replaceAll('_', ' ')}</span><p>{result.note}</p><span className="small muted">{result.coverage.bars.toLocaleString()} bars · {result.coverage.quotes.toLocaleString()} quotes · {result.coverage.gaps} gaps · {result.alignment_blocks || 0} setups filtered · {result.source}</span></div>
+          {result.contract_evaluations && <ReplayEvaluations totals={result.contract_evaluations}/>}
         </> : job.status === 'queued' || job.status === 'running' ? <p className="job-progress">{job.status === 'queued' ? 'Waiting for the separate backtest worker.' : 'Replay in progress.'}</p> : null}
       </section>;
     })}</div>;
@@ -261,6 +263,7 @@ function Backtests({data, csrf, announce}: {data: Snapshot; csrf: string; announ
 
 function ActivityLog({data, stale, sound}: {data: Snapshot; stale: boolean; sound: ReturnType<typeof useBrowserSound>}) {
   return <div className="activity-page"><AlertPanel health={data.alert_status} stale={stale} sound={sound}/>
+    <EntryActivity data={data}/>
     <section className="panel activity-log"><div className="panel-head">
     <h2>Command acknowledgments</h2><span className="section-meta">Heartbeat {clock(data.heartbeat)} ET</span>
   </div>

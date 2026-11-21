@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+from collections import Counter
 from datetime import date, datetime, timedelta
 from decimal import Decimal
 from functools import lru_cache
 from zoneinfo import ZoneInfo
 
+from .diagnostics import ContractEvaluationSummary, ContractSample, ContractThresholds
 from .models import (
     Bar,
     Bias,
@@ -143,20 +145,52 @@ def entry_block(state: EngineState, at: datetime, *, allow_indicative: bool = Fa
     return None
 
 
+def _contract_universe(
+    contracts: list[Contract], *, direction: str, spot: float,
+    at: datetime, state: EngineState, symbol: str | None = None,
+) -> tuple[list[Contract], Counter[str]]:
+    c = state.settings
+    kind = "call" if direction == "long" else "put"
+    expiry = at.astimezone(ET).date()
+    excluded: Counter[str] = Counter()
+    eligible = []
+    seen: set[str] = set()
+    for contract in contracts:
+        identity = contract.model_dump_json()
+        if identity in seen:
+            excluded["duplicate_record"] += 1
+            continue
+        seen.add(identity)
+        if not contract.tradable:
+            reason = "not_tradable"
+        elif contract.multiplier != 100:
+            reason = "multiplier"
+        elif contract.underlying != (symbol or c.symbol):
+            reason = "underlying"
+        elif contract.kind != kind:
+            reason = "kind"
+        elif contract.expiration != expiry:
+            reason = "expiration"
+        elif contract.known_at is not None and contract.known_at > at:
+            reason = "future_known"
+        elif abs(contract.strike - spot) / spot * 100 > c.max_strike_distance_pct:
+            reason = "strike_distance"
+        else:
+            eligible.append(contract)
+            continue
+        excluded[reason] += 1
+    eligible.sort(key=lambda contract: (abs(contract.strike - spot), contract.symbol))
+    return eligible, excluded
+
+
 def eligible_contracts(
     contracts: list[Contract], *, direction: str, spot: float,
     at: datetime, state: EngineState, symbol: str | None = None,
 ) -> list[Contract]:
     """The metadata-only universe shared by live selection and replay coverage."""
-    c = state.settings
-    kind = "call" if direction == "long" else "put"
-    expiry = at.astimezone(ET).date()
-    eligible = [contract for contract in contracts
-                if contract.tradable and contract.multiplier == 100 and contract.kind == kind
-                and contract.underlying == (symbol or c.symbol) and contract.expiration == expiry
-                and (contract.known_at is None or contract.known_at <= at)
-                and abs(contract.strike - spot) / spot * 100 <= c.max_strike_distance_pct]
-    return sorted(eligible, key=lambda contract: (abs(contract.strike - spot), contract.symbol))
+    eligible, _ = _contract_universe(contracts, direction=direction, spot=spot, at=at,
+                                     state=state, symbol=symbol)
+    return eligible
 
 
 def _price_after_change(price: float, percent: float) -> float:
@@ -169,32 +203,113 @@ def buffered_exit_limit(bid: float, tick: float, buffer: float) -> float:
     return max(tick, tick_price(float(target), tick, buy=False))
 
 
+def _assess_quote(contract: Contract, q: Quote | None, at: datetime,
+                  limits: ContractThresholds) -> ContractSample:
+    sample = ContractSample(symbol=contract.symbol, strike=contract.strike)
+    failures = sample.rejection_reasons
+    if q is None:
+        failures.append("missing_quote")
+        return sample
+    age = (at - q.timestamp).total_seconds()
+    sample.bid, sample.ask = q.bid, q.ask
+    sample.bid_size, sample.ask_size = q.bid_size, q.ask_size
+    sample.quote_age_seconds = age
+    if age < 0:
+        failures.append("future_quote")
+    elif age > limits.quote_max_age_seconds:
+        failures.append("stale_quote")
+    if q.ask < q.bid:
+        failures.append("crossed_quote")
+    if q.bid <= 0:
+        failures.append("zero_bid")
+    if q.bid_size <= 0:
+        failures.append("zero_bid_size")
+    if q.ask_size <= 0:
+        failures.append("zero_ask_size")
+    if failures:
+        return sample
+
+    spread, mid = q.ask - q.bid, (q.ask + q.bid) / 2
+    entry = tick_price(q.ask, contract.tick, buy=True)
+    premium = money(entry * contract.multiplier)
+    # Model the first positive tick at or below the stop, with the same buffer as live exits.
+    stop_bid = tick_price(_price_after_change(entry, -limits.initial_stop_pct), contract.tick, buy=False)
+    stop_limit = buffered_exit_limit(stop_bid, contract.tick, limits.exit_buffer_cents) if stop_bid > 0 else 0
+    fees = 2 * limits.estimated_fee_per_side
+    planned_loss = money((entry - stop_limit) * contract.multiplier) + fees
+    sample.spread_absolute, sample.spread_pct = spread, spread / mid * 100
+    sample.premium, sample.planned_loss = premium, planned_loss
+    if spread > limits.max_spread_absolute + 1e-9:
+        failures.append("spread_absolute")
+    if sample.spread_pct > limits.max_spread_pct:
+        failures.append("spread_pct")
+    if premium > limits.max_premium:
+        failures.append("premium_cap")
+    if premium + fees > limits.available_cash:
+        failures.append("cash_exhausted")
+    if planned_loss > limits.remaining_loss_budget + 1e-9:
+        failures.append("loss_budget")
+    return sample
+
+
+def evaluate_contracts(
+    contracts: list[Contract], quotes: dict[str, Quote], *, direction: str, spot: float,
+    at: datetime, state: EngineState, symbol: str | None = None,
+) -> tuple[tuple[Contract, Quote] | None, ContractEvaluationSummary]:
+    """Rank eligible contracts and explain the decision at the supplied market timestamp."""
+    c = state.settings
+    limits = ContractThresholds(
+        max_premium=c.max_premium, max_spread_absolute=c.max_spread_absolute,
+        max_spread_pct=c.max_spread_pct, max_strike_distance_pct=c.max_strike_distance_pct,
+        quote_max_age_seconds=c.quote_max_age_seconds, estimated_fee_per_side=c.estimated_fee_per_side,
+        initial_stop_pct=c.initial_stop_pct, exit_buffer_cents=c.exit_buffer_cents,
+        available_cash=200 + state.realized, remaining_loss_budget=c.daily_loss_limit + state.day_pnl,
+    )
+    eligible, exclusions = _contract_universe(contracts, direction=direction, spot=spot, at=at,
+                                               state=state, symbol=symbol)
+    summary = ContractEvaluationSummary(
+        symbol=symbol or c.symbol, direction=direction, evaluated_at=at, spot=spot,
+        config_version=state.config_version, thresholds=limits, universe_count=len(contracts),
+        eligible_count=len(eligible), metadata_exclusion_counts=dict(exclusions),
+    )
+    failures: Counter[str] = Counter()
+    selected: tuple[Contract, Quote] | None = None
+    best_key: tuple[float, float, str] | None = None
+    for contract in eligible:
+        sample = _assess_quote(contract, quotes.get(contract.symbol), at, limits)
+        # The nearest three examples and both minima follow the same stable metadata order.
+        if len(summary.examples) < 3:
+            summary.examples.append(sample)
+        failures.update(sample.rejection_reasons)
+        if sample.premium is None:
+            continue
+        summary.fresh_executable_count += 1
+        cheapest = summary.cheapest_executable
+        if cheapest is None or sample.premium < cheapest.premium:
+            summary.cheapest_executable = sample
+        if "premium_cap" not in sample.rejection_reasons and "cash_exhausted" not in sample.rejection_reasons:
+            tightest = summary.tightest_spread_within_budget
+            if tightest is None or sample.spread_absolute < tightest.spread_absolute:
+                summary.tightest_spread_within_budget = sample
+        if not sample.rejection_reasons:
+            summary.accepted_count += 1
+            key = (abs(contract.strike - spot), sample.spread_absolute, contract.symbol)
+            if best_key is None or key < best_key:
+                selected = (contract, quotes[contract.symbol])
+                best_key = key
+                summary.selected_symbol = contract.symbol
+    summary.rejected_count = summary.eligible_count - summary.accepted_count
+    summary.rejection_counts = dict(failures)
+    return selected, summary
+
+
 def choose_contract(
     contracts: list[Contract], quotes: dict[str, Quote], *, direction: str, spot: float,
     at: datetime, state: EngineState, symbol: str | None = None,
 ) -> tuple[Contract, Quote] | None:
-    c = state.settings
-    available = 200 + state.realized
-    candidates = []
-    for contract in eligible_contracts(contracts, direction=direction, spot=spot, at=at,
-                                       state=state, symbol=symbol):
-        q = quotes.get(contract.symbol)
-        if q is None or not q.valid or not q.fresh(at, c.quote_max_age_seconds):
-            continue
-        spread, mid = q.ask - q.bid, (q.ask + q.bid) / 2
-        entry_price = tick_price(q.ask, contract.tick, buy=True)
-        premium = money(entry_price * contract.multiplier)
-        # Model the first quoted tick crossing the stop. A gap or unfilled exit can cost more.
-        stop_bid = tick_price(_price_after_change(entry_price, -c.initial_stop_pct), contract.tick, buy=False)
-        # Below the minimum tick, there is no positive bid on which to trigger the stop.
-        stop_limit = buffered_exit_limit(stop_bid, contract.tick, c.exit_buffer_cents) if stop_bid > 0 else 0
-        planned_loss = money((entry_price - stop_limit) * contract.multiplier) + 2 * c.estimated_fee_per_side
-        if (spread > c.max_spread_absolute + 1e-9 or spread / mid * 100 > c.max_spread_pct
-            or premium > c.max_premium or premium + 2 * c.estimated_fee_per_side > available
-            or planned_loss > c.daily_loss_limit + state.day_pnl + 1e-9):
-            continue
-        candidates.append((abs(contract.strike - spot), spread, contract.symbol, contract, q))
-    return min(candidates, key=lambda item: item[:3])[3:] if candidates else None
+    selected, _ = evaluate_contracts(contracts, quotes, direction=direction, spot=spot, at=at,
+                                     state=state, symbol=symbol)
+    return selected
 
 
 def exit_reason(position: Position, quote: Quote | None, at: datetime, bias: Bias,

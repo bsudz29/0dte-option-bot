@@ -64,6 +64,33 @@ export type EntryAlignment = {status: 'aligned' | 'conflict' | 'warming_up' | 'n
 export type Trade = {id: string; symbol: string; kind: string; entry_time: string; exit_time: string;
   entry_price: number; exit_price: number; pnl: number; reason: string};
 export type Command = {id: string; kind: string; status: string; result: string | null; created_at: string};
+export type ContractSample = {
+  symbol: string; strike: number; bid: number | null; ask: number | null;
+  bid_size: number | null; ask_size: number | null; quote_age_seconds: number | null;
+  premium: number | null; spread_absolute: number | null; spread_pct: number | null;
+  planned_loss: number | null; rejection_reasons: string[];
+};
+export type ContractEvaluation = {
+  schema_version: number; universe_count: number; eligible_count: number; fresh_executable_count: number;
+  accepted_count: number; rejected_count: number; rejection_counts: Record<string, number>;
+  metadata_exclusion_counts: Record<string, number>; selected_symbol: string | null;
+  cheapest_executable: ContractSample | null; tightest_spread_within_budget: ContractSample | null;
+  examples: ContractSample[]; spot: number; thresholds: {
+    max_premium: number; max_spread_absolute: number; max_spread_pct: number; max_strike_distance_pct: number;
+    quote_max_age_seconds: number; estimated_fee_per_side: number; initial_stop_pct: number;
+    exit_buffer_cents: number; available_cash: number; remaining_loss_budget: number;
+  };
+};
+export type DecisionPayload = {
+  stage: string; attempt_id: string; symbol: Symbol; direction: string; candle_time: string;
+  evaluated_at: string; config_version: number; provider: string; feed_quality: string;
+  outcome: string; reason?: string; contract_symbol?: string | null; summary?: ContractEvaluation;
+};
+export type ActivityEvent = {id: number; kind: string; created_at: string; payload: unknown};
+export type EvaluationTotals = {
+  attempts: number; selected: number; rejected: number; eligible: number; rejected_contracts: number;
+  rejection_counts: Record<string, number>; entry_decisions: Record<string, number>;
+};
 export type Report = {
   mode: string; valid_options_pnl: boolean; source: string; signals: number; trade_count: number;
   pnl: number | null; return_pct: number | null; max_drawdown: number | null;
@@ -71,6 +98,7 @@ export type Report = {
   coverage: {bars: number; quotes: number; gaps: number; open_exposure: boolean};
   trades: Trade[]; error?: string;
   alignment_blocks?: number;
+  contract_evaluations?: EvaluationTotals;
 };
 export type Job = {id: string; dataset: string; status: string; result: Report | {error: string} | null;
   created_at: string};
@@ -78,6 +106,8 @@ export type Snapshot = {
   markets: Record<Symbol, MarketSnapshot>;
   server_time: string; alert_status: AlertStatus; notification_events: NotificationEvent[];
   entry_research: EntryResearch | null;
+  activity_events: ActivityEvent[];
+  entry_diagnostics_health: {queued: number; failed: number; dropped: number};
   mode: 'PAPER'; paused: boolean; pause_reason: string; halted_date: string | null;
   equity: number; realized: number; day_pnl: number; unrealized: number; entries_today: number;
   settings: Settings; pending_settings: Settings | null; config_version: number;

@@ -78,3 +78,13 @@ Alpaca option OHLC bars are not substituted for historical bid/ask quotes.
 
 Compare presets on the same data and reserve later periods for evaluation. Good bias
 accuracy does not establish positive options expectancy after spread, decay, and costs.
+
+## Contract evaluation diagnostics
+
+Reports include `contract_evaluations`: counts of actual evaluations, selections,
+failed selections, eligible/rejected contract observations, overlapping failed checks,
+and downstream entry decisions by stage/outcome. These are aggregated from the same
+engine events used in paper trading. Repeated coverage searches and continuing signals
+without a new attempt do not create extra evaluation records. Quote-provider failures
+and later entry blocks are separate decisions rather than invented contract rejections.
+The statistics describe supplied historical data; missing coverage still withholds P&L.

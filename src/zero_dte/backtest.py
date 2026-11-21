@@ -17,6 +17,9 @@ class ReplayStore:
         self.trades: deque[dict] = deque(maxlen=200)
         self.trade_count = self.wins = 0
         self.gross_profit = self.gross_loss = self.total_pnl = 0.0
+        self.contract_evaluations = {"attempts": 0, "selected": 0, "rejected": 0,
+            "eligible": 0, "rejected_contracts": 0, "rejection_counts": Counter(),
+            "entry_decisions": Counter()}
 
     def load(self):
         return EngineState(), {}
@@ -30,8 +33,17 @@ class ReplayStore:
             self.gross_profit += max(0, trade["pnl"])
             self.gross_loss += max(0, -trade["pnl"])
 
-    def event(self, *_):
-        pass
+    def event(self, kind, payload):
+        stats = self.contract_evaluations
+        if kind == "contract_evaluation":
+            summary = payload["summary"]
+            stats["attempts"] += 1
+            stats[payload["outcome"]] += 1
+            stats["eligible"] += summary["eligible_count"]
+            stats["rejected_contracts"] += summary["rejected_count"]
+            stats["rejection_counts"].update(summary["rejection_counts"])
+        elif kind == "entry_decision":
+            stats["entry_decisions"][f'{payload["stage"]}/{payload["outcome"]}'] += 1
 
     def record(self, *_):
         pass
@@ -225,6 +237,7 @@ async def run_backtest(path: Path, config: Settings, *, latency_ms: int = 250,
         "signals": counts["signals"], "signal_examples": signals,
         "alignment_blocks": counts["alignment_blocks"],
         "trade_count": store.trade_count, "trades": trades, "skips": dict(skips),
+        "contract_evaluations": store.contract_evaluations,
         "pnl": money(s.realized) if valid_pnl else None,
         "return_pct": s.realized / 200 * 100 if valid_pnl else None,
         "max_drawdown": money(drawdown) if valid_pnl else None,

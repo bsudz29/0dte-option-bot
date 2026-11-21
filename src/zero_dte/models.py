@@ -347,6 +347,7 @@ class MarketState(Model):
 
 
 class EngineState(MarketState):
+    entry_diagnostics_health: dict[str, int] = Field(default_factory=lambda: {"queued": 0, "failed": 0, "dropped": 0})
     alert_status: AlertStatus = Field(default_factory=AlertStatus)
     notification_events: list[NotificationEvent] = Field(default_factory=list, max_length=100)
     mode: Literal["PAPER"] = "PAPER"

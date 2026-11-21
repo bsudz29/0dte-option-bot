@@ -13,6 +13,7 @@ import httpx
 
 from .alerts import WebhookAlerts
 from .broker import Broker
+from .diagnostic_events import DiagnosticEvents
 from .greeks import estimate_greeks
 from .indicator import BiasIndicator
 from .models import (
@@ -38,9 +39,9 @@ from .models import (
 from .rules import (
     ET,
     buffered_exit_limit,
-    choose_contract,
     entry_alignment,
     entry_block,
+    evaluate_contracts,
     exit_reason,
     qualifying,
     session_close,
@@ -133,12 +134,14 @@ class MinuteCoordinator:
 
 class Engine:
     def __init__(self, store: Store, broker: Broker, *, allow_indicative: bool = False,
-                 alerts: WebhookAlerts | None = None):
+                 alerts: WebhookAlerts | None = None, diagnostic_events: DiagnosticEvents | None = None):
         self.store, self.broker = store, broker
         self.alerts = alerts
+        self.diagnostic_events = diagnostic_events
         self._pending_trade: dict | None = None
         self.state, raw = store.load()
         self.state.alert_status = AlertStatus()
+        self.state.entry_diagnostics_health = {"queued": 0, "failed": 0, "dropped": 0}
         self.refresh_alert_status()
         self.indicators = {
             self.state.settings.symbol: BiasIndicator.restore(self.state.settings, raw),
@@ -163,7 +166,7 @@ class Engine:
             self.state.settings_revision += 1
             self.state.previous_qualifying = False
             self.persist()
-            self.store.event("entry_policy_updated", {
+            self.record_diagnostic("entry_policy_updated", {
                 "config_version": self.state.config_version,
                 "require_alignment": self.state.settings.require_alignment,
                 "reason": "Separate aligned-entry filter; original Pine scoring preserved",
@@ -191,6 +194,11 @@ class Engine:
 
     def persist(self, *, trade=None):
         self.refresh_alert_status()
+        if self.diagnostic_events is not None:
+            try:
+                self.state.entry_diagnostics_health = self.diagnostic_events.snapshot()
+            except Exception:
+                log.warning("Could not sample entry diagnostics status")
         if trade is not None:
             if self._pending_trade is not None and self._pending_trade["id"] != trade["id"]:
                 raise RuntimeError("A prior fill must be saved before another trade")
@@ -216,6 +224,51 @@ class Engine:
                 self.alerts.enqueue(message)
             except Exception:
                 log.warning("Could not enqueue webhook alert")
+
+    def record_diagnostic(self, kind: str, payload: dict):
+        try:
+            if self.diagnostic_events is not None:
+                self.diagnostic_events.emit(kind, payload)
+            else:
+                self.store.event(kind, payload)
+        except Exception:
+            self.diagnostic_failure()
+            log.warning("Could not save entry diagnostics")
+
+    def diagnostic_failure(self):
+        if self.diagnostic_events is not None:
+            self.diagnostic_events.failed += 1
+        else:
+            self.state.entry_diagnostics_health["failed"] += 1
+
+    def diagnostic_context(self, setup: EntrySetup, at: datetime) -> dict:
+        return {"attempt_id": f"{setup.signal_id}:{setup.bar.timestamp.isoformat()}",
+                "symbol": setup.bar.symbol, "direction": setup.direction,
+                "candle_time": setup.bar.timestamp.isoformat(), "evaluated_at": at.isoformat(),
+                "config_version": setup.config_version, "provider": self.state.provider,
+                "feed_quality": self.state.feed_quality}
+
+    def entry_decision(self, setup: EntrySetup, at: datetime, stage: str, outcome: str,
+                       reason: str, contract_symbol: str | None = None):
+        try:
+            self.record_diagnostic("entry_decision", {**self.diagnostic_context(setup, at),
+                "stage": stage, "outcome": outcome, "reason": reason, "contract_symbol": contract_symbol})
+        except Exception:
+            self.diagnostic_failure()
+            log.warning("Could not build entry diagnostics")
+
+    def evaluate_setup(self, setup: EntrySetup, at: datetime,
+                       contracts: list[Contract], quotes: dict[str, Quote]):
+        selected, summary = evaluate_contracts(contracts, quotes, direction=setup.direction,
+            spot=setup.bar.close, at=at, state=self.state, symbol=setup.bar.symbol)
+        try:
+            self.record_diagnostic("contract_evaluation", {**self.diagnostic_context(setup, at),
+                "stage": "contract_selection", "outcome": "selected" if selected else "rejected",
+                "summary": summary.model_dump(mode="json")})
+        except Exception:
+            self.diagnostic_failure()
+            log.warning("Could not build contract diagnostics")
+        return selected, summary
 
     def record_notification(self, identifier: str, kind: str, at: datetime, message: str) -> bool:
         if any(event.id == identifier for event in self.state.notification_events):
@@ -356,7 +409,7 @@ class Engine:
                 self.notify(message)
             return
         if order.terminal:
-            self.store.event("order_terminal", order.model_dump(mode="json"))
+            self.record_diagnostic("order_terminal", order.model_dump(mode="json"))
             if order.side == "buy":
                 market = self.market(s.order_contract.underlying) if s.order_contract else None
                 signal = market.entry_signal if market else None
@@ -576,12 +629,21 @@ class Engine:
                                   "config_version": s.config_version, "warmup": not entries})
         if not entries:
             return
+        tracking = market.entry_signal
+        tracked_setup = EntrySetup(bar, tracking.id, market.bias.conviction,
+            market.bias.direction, s.config_version) if (
+                signal and tracking and tracking.attempts < 2
+                and (not was_qualifying or tracking.retry_pending)) else None
         if (at - bar.available_at).total_seconds() > 30:
             market.skip_reason = "Delayed candle; recording only"
+            if tracked_setup:
+                self.entry_decision(tracked_setup, at, "entry_gate", "blocked", market.skip_reason)
             return
         blocked = entry_block(s, at, allow_indicative=self.allow_indicative)
         if blocked:
             market.skip_reason = blocked
+            if tracked_setup:
+                self.entry_decision(tracked_setup, at, "entry_gate", "blocked", blocked)
             return
         if (s.settings.require_alignment or s.settings.require_session_pivots) and alignment.status != "aligned":
             market.skip_reason = "Alignment filter: " + "; ".join(alignment.reasons)
@@ -616,32 +678,42 @@ class Engine:
         s, bar = self.state, setup.bar
         market = self.market(bar.symbol)
         if not self.setup_current(setup):
+            self.entry_decision(setup, at, "entry_gate", "blocked", "Signal changed or attempt budget exhausted")
             return None
         contracts = [contract for contract in contracts if contract.underlying == bar.symbol]
         if not contracts:
             market.skip_reason = f"No eligible {bar.symbol} 0DTE contracts returned by market-data provider"
+            self.evaluate_setup(setup, at, [], {})
+            self.entry_decision(setup, at, "discovery", "unavailable", market.skip_reason)
             return
         if quote_loader is not None:
-            quotes = await quote_loader([contract.symbol for contract in contracts])
+            try:
+                quotes = await quote_loader([contract.symbol for contract in contracts])
+            except Exception:
+                self.entry_decision(setup, now_utc(), "quote_fetch", "unavailable",
+                                    "Provider quote request failed")
+                raise
             at = now_utc()
             if (at - bar.available_at).total_seconds() > 30:
                 market.skip_reason = "Delayed candle; recording only"
+                self.entry_decision(setup, at, "entry_gate", "blocked", market.skip_reason)
                 return
             blocked = entry_block(s, at, allow_indicative=self.allow_indicative)
             if blocked:
                 market.skip_reason = blocked
+                self.entry_decision(setup, at, "entry_gate", "blocked", blocked)
                 return
         if not quotes:
-            market.skip_reason = "No option quotes returned for eligible contracts"
-            return
-        selected = choose_contract(contracts, quotes, direction=setup.direction, spot=bar.close,
-                                   at=at, state=s, symbol=bar.symbol)
+            self.entry_decision(setup, at, "quote_fetch", "unavailable",
+                                "No option quotes returned for eligible contracts")
+        selected, summary = self.evaluate_setup(setup, at, contracts, quotes)
         if selected is None:
-            market.skip_reason = "No affordable contract meets spread, distance, liquidity, and risk filters"
+            market.skip_reason = summary.message()
             return
         contract, quote = selected
         if quote.quality != "real" and not self.allow_indicative:
             market.skip_reason = "Option quote is not real market data"
+            self.entry_decision(setup, at, "entry_gate", "blocked", market.skip_reason, contract.symbol)
             return
         # Diagnostics use explicit sampled inputs and never affect candidate eligibility.
         try:
@@ -698,6 +770,8 @@ class Engine:
                     candidates.append(result)
                 else:
                     self.market(setup.bar.symbol).skip_reason = "Candidate expired before ranking"
+                    self.entry_decision(setup, decision_at, "entry_gate", "blocked",
+                                        "Candidate expired before ranking", result.contract.symbol)
         if not candidates:
             return
         candidates.sort(key=lambda candidate: candidate.rank)
@@ -705,8 +779,12 @@ class Engine:
         for candidate in candidates[1:]:
             self.market(candidate.setup.bar.symbol).skip_reason = (
                 f"Higher-ranked setup selected: {winner.setup.bar.symbol}")
+            self.entry_decision(candidate.setup, decision_at, "ranking", "blocked",
+                self.market(candidate.setup.bar.symbol).skip_reason, candidate.contract.symbol)
+        self.entry_decision(winner.setup, decision_at, "ranking", "selected",
+                            "Highest-ranked eligible setup", winner.contract.symbol)
         if len(setups) > 1:
-            self.store.event("setup_ranking", {
+            self.record_diagnostic("setup_ranking", {
                 "minute": winner.setup.bar.timestamp.isoformat(),
                 "selected": winner.setup.bar.symbol,
                 "candidates": [{"symbol": c.setup.bar.symbol, "conviction": c.setup.conviction,
@@ -719,24 +797,37 @@ class Engine:
         s, setup, contract, quote = self.state, candidate.setup, candidate.contract, candidate.quote
         bar, market = setup.bar, self.market(setup.bar.symbol)
         if not self.setup_current(setup):
+            self.entry_decision(setup, at, "entry_gate", "blocked", "Signal changed or attempt budget exhausted", contract.symbol)
             return
         blocked = entry_block(s, at, allow_indicative=self.allow_indicative)
         if blocked:
             market.skip_reason = blocked
+            self.entry_decision(setup, at, "entry_gate", "blocked", blocked, contract.symbol)
             return
         if not 0 <= (at - bar.available_at).total_seconds() <= 30:
             market.skip_reason = "Delayed candle; recording only"
+            self.entry_decision(setup, at, "entry_gate", "blocked", market.skip_reason, contract.symbol)
             return
         if not quote.fresh(at, s.settings.quote_max_age_seconds):
             market.skip_reason = "Option quote expired before submission"
+            self.entry_decision(setup, at, "entry_gate", "blocked", market.skip_reason, contract.symbol)
             return
-        account = await self.broker.account()
+        try:
+            account = await self.broker.account()
+        except Exception:
+            self.entry_decision(setup, now_utc() if live else at, "broker_gate", "unavailable",
+                                "Broker account request failed", contract.symbol)
+            raise
+        if live:
+            at = now_utc()
         if not account["active"] or account["options_level"] < 2:
             market.skip_reason = "Paper account needs active trading and long-option approval"
+            self.entry_decision(setup, at, "broker_gate", "blocked", market.skip_reason, contract.symbol)
             return
         if account["buying_power"] < (tick_price(quote.ask, contract.tick, buy=True)
                                       * contract.multiplier + 2 * s.settings.estimated_fee_per_side):
             market.skip_reason = "Broker options buying power is insufficient"
+            self.entry_decision(setup, at, "broker_gate", "blocked", market.skip_reason, contract.symbol)
             return
         if live:
             # The live account request can cross the cutoff or outlast a quote or bar.
@@ -744,20 +835,31 @@ class Engine:
             blocked = entry_block(s, at, allow_indicative=self.allow_indicative)
             if blocked:
                 market.skip_reason = blocked
+                self.entry_decision(setup, at, "entry_gate", "blocked", blocked, contract.symbol)
                 return
             if not 0 <= (at - bar.available_at).total_seconds() <= 30:
                 market.skip_reason = "Delayed candle; recording only"
+                self.entry_decision(setup, at, "entry_gate", "blocked", market.skip_reason, contract.symbol)
                 return
             if not quote.fresh(at, s.settings.quote_max_age_seconds):
                 market.skip_reason = "Option quote expired before submission"
+                self.entry_decision(setup, at, "entry_gate", "blocked", market.skip_reason, contract.symbol)
                 return
         market.skip_reason = "Entry submitted"
         if not self.setup_current(setup):
+            self.entry_decision(setup, at, "entry_gate", "blocked", "Signal changed or attempt budget exhausted", contract.symbol)
             return
-        await self.place(contract, "buy", quote.ask, at,
-                         f"{s.settings.entry_preset}: {setup.direction}",
-                         signal_id=setup.signal_id, entry_spot=bar.close,
-                         entry_research=candidate.research)
+        try:
+            await self.place(contract, "buy", quote.ask, at,
+                             f"{s.settings.entry_preset}: {setup.direction}",
+                             signal_id=setup.signal_id, entry_spot=bar.close,
+                             entry_research=candidate.research)
+        except Exception:
+            self.entry_decision(setup, now_utc() if live else at, "submission", "unavailable",
+                                "Order submission requires reconciliation", contract.symbol)
+            raise
+        self.entry_decision(setup, now_utc() if live else at, "submission", "submitted",
+                            "Entry intent submitted; see broker order outcome", contract.symbol)
 
     async def manage(self, quotes: dict[str, Quote], at: datetime):
         s = self.state
@@ -811,10 +913,17 @@ class MarketPoll:
     contracts: list[Contract] = field(default_factory=list)
 
 
-async def run_engine(store: Store, broker: Broker, provider, stop: asyncio.Event,
+async def run_engine(store: Store, broker: Broker, provider, stop: asyncio.Event, **kwargs):
+    async with DiagnosticEvents(store) as diagnostic_events:
+        return await _run_engine(store, broker, provider, stop,
+                                 diagnostic_events=diagnostic_events, **kwargs)
+
+
+async def _run_engine(store: Store, broker: Broker, provider, stop: asyncio.Event,
                      *, fallback=None, allow_indicative=False, bar_request_timeout_seconds=45,
-                     alerts: WebhookAlerts | None = None):
-    engine = Engine(store, broker, allow_indicative=allow_indicative, alerts=alerts)
+                     alerts: WebhookAlerts | None = None, diagnostic_events: DiagnosticEvents):
+    engine = Engine(store, broker, allow_indicative=allow_indicative, alerts=alerts,
+                    diagnostic_events=diagnostic_events)
     s = engine.state
     s.provider, s.feed_quality = provider.name, provider.quality
     polls: dict[Symbol, MarketPoll] = {}
@@ -895,7 +1004,7 @@ async def run_engine(store: Store, broker: Broker, provider, stop: asyncio.Event
                         poll.last_bars = at-timedelta(seconds=10)
                         market.market_connected = False
                         market.market_error = "Market-data request timed out; reconnecting"
-                        store.event("market_data_timeout", {
+                        engine.record_diagnostic("market_data_timeout", {
                             "symbol": symbol, "timeout_seconds": bar_request_timeout_seconds})
                         if hasattr(provider, "reset"):
                             await provider.reset()
