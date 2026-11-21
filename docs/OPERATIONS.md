@@ -73,6 +73,32 @@ validated. This adapter calls only `get_equity_historicals`, `get_option_chains`
 Robinhood are never used. If renewal needs interaction, entries halt; existing bot
 positions can use fresh Alpaca quotes for closing management. No silent entry-feed swap.
 
+## Webhook alerts
+
+The paper engine can notify a single destination about confirmed entry and exit
+fills, a daily loss halt, and broker reconciliation failures. Exit messages include
+realized trade P&L. Keep the destination and credentials in the host's private
+`.env`. Leaving `WEBHOOK_URL` empty disables delivery.
+
+| Destination | `WEBHOOK_URL` | Provider settings |
+| --- | --- | --- |
+| Discord | The full incoming channel webhook URL | `WEBHOOK_PROVIDER=discord`. Sends JSON `content` with mentions disabled. [Discord webhook reference](https://docs.discord.com/developers/resources/webhook#execute-webhook) |
+| Telegram | `https://api.telegram.org/bot<TOKEN>/sendMessage` | `WEBHOOK_PROVIDER=telegram` and `WEBHOOK_TELEGRAM_CHAT_ID=<chat ID>`. Sends the message as plain text. [Telegram sendMessage](https://core.telegram.org/bots/api#sendmessage) |
+| ntfy | Your private topic URL, e.g. `https://notify.example.org/<topic>` | `WEBHOOK_PROVIDER=ntfy`. Sends a UTF-8 text body. [ntfy publishing](https://docs.ntfy.sh/publish/) |
+| Custom receiver | Your HTTP(S) endpoint | `WEBHOOK_PROVIDER=generic`. Sends a POST with JSON `{"text":"…"}`. |
+
+`WEBHOOK_PROVIDER=auto` detects the official Discord, Telegram and ntfy.sh hosts.
+Other hosts receive the generic JSON format unless a provider is specified. Recreate
+the engine container when applying environment changes. Its graceful shutdown can
+begin closing an open position, so schedule the restart when flat.
+
+A background worker delivers up to 64 waiting messages in order. Each attempt has
+a three-second deadline. Network failures, server errors, and short rate limits can
+trigger up to two retries. A timed-out request may already have reached the recipient.
+The queue lives in memory; overflow, process failure, or shutdown after the two-second
+drain can drop messages. Delivery failures appear in the engine log. The trade journal
+and broker records remain the sources for fills.
+
 ## State and recovery
 
 The default ETF entry window is 09:35–15:30 Eastern, with 15:30 excluded.
@@ -122,6 +148,37 @@ also applies when a smaller trend lookback is selected. Existing position exits
 continue to use their recorded settings.
 
 Recording retention is checked once per 900 seconds of monotonic elapsed time.
+
+### Exit controls and ranking
+
+`exit_buffer_cents` is a legacy field name for dollars per option share: `0.02`
+subtracts two cents from the executable bid before rounding the sell limit down to
+a contract tick. It defaults to zero and applies to all exits. Contract selection
+budgets the tick-rounded initial stop, buffer, and both estimated fees against the
+remaining daily loss allowance. Gaps and unfilled limits can still exceed this model.
+
+`take_profit_pct` and `break_even_activation_pct` default to null (off). A fresh bid
+can arm break-even; that state survives restart. Its fee-adjusted floor rounds up
+entry price plus the paid entry fee and estimated exit fee per contract share. With
+a buffer, the bid trigger moves up so the modeled executable limit reaches that
+floor. This is a trigger, not a guaranteed fill price or net outcome.
+
+Exit precedence is flatten, daily halt, session cutoff, holding timeout, opposite
+bias, initial stop, break-even, trailing stop, then take-profit. Stale quotes cannot
+arm profit controls or place a sell. Each position keeps its entry-time settings.
+
+Multi-market ranking waits up to 750 ms from the first provider request completion
+for a closed minute, rather than from an assumed wall-clock delivery time. Highest
+conviction wins, then tightest selected-option spread percentage; symbol names break
+exact ties. Missing feeds cannot hold the window open. Quotes, the shared risk rules,
+and buying power are checked again before the one winning order is submitted.
+Late bars update indicators but cannot reopen that minute. Replay remains per-market,
+so it does not claim to reproduce portfolio ranking across the three markets.
+
+Chart indicator points are saved with their completed candles, independently per
+market, bounded to 360 points. Older snapshots accumulate overlays as new bars arrive.
+Entry spot is the underlying close used for a buy intent, retained through fills and
+restarts. Legacy positions without this metadata omit that guide.
 
 For incidents: pause entries, inspect the paper broker directly, reconcile exposure,
 and use Flatten & pause. If data/broker access is unavailable, close positions in the

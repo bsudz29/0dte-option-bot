@@ -65,6 +65,14 @@ Alpaca option OHLC bars are not substituted for historical bid/ask quotes.
 - Missing real quotes, incomplete declared coverage, stale holding quotes, or unresolved
   terminal exposure withhold options P&L, drawdown, win rate, and return. Signal analysis
   remains available. A coverage declaration cannot repair gaps detected by the engine.
+- Entry coverage uses the same metadata, strike range, and selection order as live
+  trading. When a contract is selected, missing or invalid quotes at closer and equal
+  strike distances still invalidate coverage; farther strikes cannot change that choice.
+  When none is selected, all metadata-eligible contracts need coverage. Checks apply
+  to actual new/retry entry attempts, rather than every continuing qualifying candle.
+  Working orders and held positions always require fresh executable quotes, including
+  across intervals with no bar event. The full configured cheap-contract search remains
+  available. Single-market replay does not simulate cross-market candidate ranking.
 - Backtest fees are estimates from the tested configuration; queue position, hidden
   liquidity, and market impact are not modeled. Quote-driven results are still simulation.
 

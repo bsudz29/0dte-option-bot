@@ -19,6 +19,12 @@ test('sign in, navigation, saved settings, acknowledgments, and sign out', async
   await expect(page.getByLabel('Require aligned trend, VWAP, and EMAs')).toBeChecked();
   await page.getByLabel('Distance below highest bid').fill('8');
   await page.getByLabel('Maximum distance from spot').fill('10');
+  await expect(page.getByLabel('Sell limit buffer below bid')).toHaveValue('0');
+  await expect(page.getByLabel('Take profit at gain')).toHaveValue('');
+  await expect(page.getByLabel('Gain to arm break-even stop')).toHaveValue('');
+  await page.getByLabel('Sell limit buffer below bid').fill('0.03');
+  await page.getByLabel('Take profit at gain').fill('20');
+  await page.getByLabel('Gain to arm break-even stop').fill('10');
   await page.getByRole('button', {name: 'Save settings'}).click();
   await expect(page.getByRole('status')).toContainText('Engine acknowledged', {timeout: 10000});
   await page.reload();
@@ -26,6 +32,17 @@ test('sign in, navigation, saved settings, acknowledgments, and sign out', async
   await expect(page.getByRole('radio', {name: 'Probable + breakout'})).toBeChecked();
   await expect(page.getByLabel('Distance below highest bid')).toHaveValue('8');
   await expect(page.getByLabel('Maximum distance from spot')).toHaveValue('10');
+  await expect(page.getByLabel('Sell limit buffer below bid')).toHaveValue('0.03');
+  await expect(page.getByLabel('Take profit at gain')).toHaveValue('20');
+  await expect(page.getByLabel('Gain to arm break-even stop')).toHaveValue('10');
+  await page.getByLabel('Take profit at gain').fill('');
+  await page.getByLabel('Gain to arm break-even stop').fill('');
+  await page.getByLabel('Sell limit buffer below bid').fill('0');
+  await page.getByRole('button', {name: 'Save settings'}).click();
+  await expect.poll(async () => {
+    const {settings} = await (await page.request.get('/api/status')).json();
+    return [settings.take_profit_pct, settings.break_even_activation_pct, settings.exit_buffer_cents];
+  }).toEqual([null, null, 0]);
   await expect(page.getByLabel('Require aligned trend, VWAP, and EMAs')).toBeChecked();
   await page.getByRole('button', {name: 'Activity', exact: true}).click();
   await expect(page.getByRole('heading', {name: 'Command acknowledgments'})).toBeVisible();
@@ -58,6 +75,33 @@ test('conflicting original bias is blocked, aligned bias passes, and stale data 
   await expect(panel.getByText('Stale candle', {exact: true})).toBeVisible();
 });
 
+test('overlay values follow the selected completed bar and toggles change its plot', async ({page}) => {
+  await signIn(page);
+  const chart = page.getByRole('img', {name: /SPY one-minute candlestick chart/});
+  const overlays = page.getByRole('group', {name: 'Chart overlays'});
+  await chart.focus();
+  await chart.press('ArrowLeft');
+  const timestamp = await page.locator('.candle-kind time').getAttribute('datetime');
+  const {markets} = await (await page.request.get('/api/status')).json();
+  const point = markets.SPY.indicator_points.find((p: {timestamp: string}) => p.timestamp === timestamp);
+  const format = new Intl.NumberFormat('en-US', {minimumFractionDigits: 2, maximumFractionDigits: 4});
+  for (const [label, field] of [['VWAP','vwap'], ['EMA 9','ema9'], ['EMA 20','ema20'], ['EMA 50','ema50']]) {
+    const button = overlays.getByRole('button', {name: label, exact: true});
+    await expect(button).toHaveAttribute('aria-pressed', 'true');
+    await expect(button).toContainText(format.format(point[field]));
+  }
+  await chart.press('Escape');
+  await chart.evaluate(el => (el as HTMLCanvasElement).blur());
+  const plot = () => chart.evaluate(el => (el as HTMLCanvasElement).toDataURL());
+  const before = await plot();
+  const vwap = overlays.getByRole('button', {name: 'VWAP', exact: true});
+  await vwap.click();
+  await expect(vwap).toHaveAttribute('aria-pressed', 'false');
+  await expect.poll(plot).not.toBe(before);
+  await vwap.click();
+  await expect.poll(plot).toBe(before);
+});
+
 test('forming trade samples move the chart without changing closed-candle bias', async ({page}) => {
   await signIn(page);
   await page.request.post('/__test/bias-case', {data: {case: 'aligned'}});
@@ -65,6 +109,7 @@ test('forming trade samples move the chart without changing closed-candle bias',
   await expect(page.locator('.price')).toContainText('$718.25', {timeout: 10000});
   await expect(page.getByText('Forming · sampled trades', {exact: true})).toBeVisible();
   await expect(page.locator('.chart-readout')).toContainText('C 718.25');
+  await expect(page.getByRole('button', {name: 'VWAP', exact: true})).toHaveText('VWAP');
   const bias = await page.locator('.indicator-reference').innerText();
   await page.request.post('/__test/live-quote', {data: {price: 717.75}});
   await expect(page.locator('.price')).toContainText('$717.75', {timeout: 10000});
@@ -75,6 +120,7 @@ test('forming trade samples move the chart without changing closed-candle bias',
   await chart.focus();
   await chart.press('ArrowLeft');
   await expect(page.locator('.chart-readout')).toContainText('Vol 100K');
+  await expect(page.getByRole('button', {name: 'VWAP', exact: true})).toHaveText(/VWAP\d/);
   await expect(page.locator('.chart-readout')).not.toContainText('Forming');
   await chart.press('Escape');
   await expect(page.locator('.chart-readout')).toContainText('C 717.75');
@@ -86,6 +132,7 @@ test('open position retains exit settings across edits and browser reload', asyn
   await signIn(page);
   await page.request.post('/__test/position');
   await expect(page.getByText('1 contract', {exact: true})).toBeVisible({timeout: 10000});
+  await expect(page.locator('.entry-level')).toContainText('SPY entry spot $715.125');
   await page.getByRole('button', {name: 'Strategy', exact: true}).click();
   const original = await page.getByLabel('Distance below highest bid').inputValue();
   await page.getByLabel('Distance below highest bid').fill(original === '7' ? '6' : '7');
@@ -95,6 +142,7 @@ test('open position retains exit settings across edits and browser reload', asyn
   await page.reload();
   await expect(page.getByText('1 contract', {exact: true})).toBeVisible();
   await page.request.post('/__test/close');
+  await expect(page.locator('.entry-level')).toHaveCount(0);
 });
 
 test('backtests queue in the separate worker and expose pending state', async ({page}) => {
@@ -134,14 +182,21 @@ test('watchlist settings persist and chart selection stays separate from shared 
   await expect(page.getByRole('status')).toContainText('Engine acknowledged');
   await page.getByRole('button', {name: 'Overview', exact: true}).click();
   const charts = page.getByRole('navigation', {name: 'Market charts'});
+  await page.request.post('/__test/position');
+  await expect(page.locator('.entry-level')).toContainText('SPY entry spot $715.125');
   await charts.getByRole('button', {name: /QQQ/}).click();
+  await expect(page.locator('.entry-level')).toHaveCount(0);
   await expect(page.getByText('Nasdaq-100 ETF', {exact: true})).toBeVisible();
   await expect(page.getByRole('img', {name: /QQQ one-minute candlestick chart/})).toBeVisible();
   const qqq = await page.locator('.price').innerText();
+  const qqqOverlay = await page.getByRole('button', {name: 'EMA 9', exact: true}).innerText();
   await charts.getByRole('button', {name: /IWM/}).click();
   await expect(page.getByText('Russell 2000 ETF', {exact: true})).toBeVisible();
   await expect(page.getByRole('img', {name: /IWM one-minute candlestick chart/})).toBeVisible();
   expect(await page.locator('.price').innerText()).not.toBe(qqq);
+  await expect(page.getByRole('button', {name: 'EMA 9', exact: true})).not.toHaveText(qqqOverlay);
+  await expect(page.locator('.entry-level')).toHaveCount(0);
+  await page.request.post('/__test/close');
   await page.setViewportSize({width: 320, height: 844});
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
   await page.reload();

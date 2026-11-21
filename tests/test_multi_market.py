@@ -13,7 +13,7 @@ from zero_dte.backtest import run_backtest
 from zero_dte.broker import ReplayBroker
 from zero_dte.engine import Engine, run_engine
 from zero_dte.market import AlpacaData, RobinhoodData
-from zero_dte.models import Bar, Bias, Contract, EngineState, Quote, Settings, SpotQuote, now_utc
+from zero_dte.models import Bar, Bias, Contract, EngineState, Quote, Settings, SpotQuote
 from zero_dte.rules import choose_contract
 from zero_dte.storage import Store
 
@@ -105,7 +105,8 @@ def test_contract_selection_matches_the_signal_underlying(at, symbol):
 
 
 @pytest.mark.parametrize("symbol", ["QQQ", "IWM"])
-async def test_both_providers_route_history_spot_and_contracts(tmp_path, at, symbol):
+async def test_both_providers_route_history_spot_and_contracts(tmp_path, at, symbol, monkeypatch):
+    monkeypatch.setattr("zero_dte.market.now_utc", lambda: at)
     contract = option(symbol, at, 100)
     bar = candle(symbol, at, 100)
     async def handler(request):
@@ -139,22 +140,22 @@ async def test_both_providers_route_history_spot_and_contracts(tmp_path, at, sym
             return {"results": [{"symbol": "SPY", "bars": [raw]}, {"symbol": symbol, "bars": [raw]}]}
         if name == "get_option_chains":
             assert arguments["underlying_symbol"] == symbol
-            return {"chains": [{"id": symbol, "expiration_dates": [str(now_utc().date())]}]}
+            return {"chains": [{"id": symbol, "expiration_dates": [str(at.date())]}]}
         if name == "get_option_instruments":
-            day = str(now_utc().date())
+            day = str(at.date())
             return {"instruments": [{"id": "id-"+symbol, "chain_id": symbol, "chain_symbol": symbol,
                 "expiration_date": day, "state": "active", "tradability": "tradable",
                 "underlying_type": "equity", "type": "call", "strike_price": "100",
                 "trade_value_multiplier": "100", "min_ticks": {"above_tick": ".01", "below_tick": ".01"}}]}
         assert arguments["instrument_ids"] == ["id-"+symbol]
         return {"results": [{"quote": {"instrument_id": "id-"+symbol,
-            "updated_at": now_utc().isoformat(), "bid_price": ".49", "ask_price": ".50",
+            "updated_at": at.isoformat(), "bid_price": ".49", "ask_price": ".50",
             "bid_size": 10, "ask_size": 10}}]}
     robinhood.call = call
     assert (await robinhood.spot_quote(symbol=symbol)).symbol == symbol
     assert len(await robinhood.bars(at-timedelta(minutes=2), at, symbol=symbol)) == 1
     # A restarted provider rebuilds the correct market's OCC-to-instrument mapping.
-    current = option(symbol, now_utc(), 100)
+    current = option(symbol, at, 100)
     found = await robinhood.quotes([current.symbol])
     assert current.symbol in found
 
@@ -191,7 +192,8 @@ async def test_replay_uses_manifest_market_and_rejects_mixed_bars(tmp_path, at, 
         await run_backtest(path, config())
 
 
-async def test_runtime_polls_all_markets_even_when_one_feed_fails(tmp_path):
+async def test_runtime_polls_all_markets_even_when_one_feed_fails(tmp_path, at, monkeypatch):
+    monkeypatch.setattr("zero_dte.engine.now_utc", lambda: at)
     store, broker, stop = Store(tmp_path), ReplayBroker(), asyncio.Event()
     state, _ = store.load()
     state.settings = config()

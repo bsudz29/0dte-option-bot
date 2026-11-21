@@ -1,8 +1,15 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import type { Bar, FormingCandle, Snapshot, Symbol } from './types';
+import type { Bar, ChartIndicatorPoint, FormingCandle, Snapshot, Symbol } from './types';
 import './chart.css';
 
 type Candle = Bar | FormingCandle;
+const overlays = [
+  {key: 'vwap', name: 'VWAP', color: '#3656a6', dash: [], style: 'solid'},
+  {key: 'ema9', name: 'EMA 9', color: '#96651a', dash: [], style: 'solid'},
+  {key: 'ema20', name: 'EMA 20', color: '#74518e', dash: [5, 3], style: 'dashed'},
+  {key: 'ema50', name: 'EMA 50', color: '#526779', dash: [1.5, 2.5], style: 'dotted'},
+] as const;
+type OverlayKey = typeof overlays[number]['key'];
 
 const minute = new Intl.DateTimeFormat('en-GB', {
   timeZone: 'America/New_York', hour: '2-digit', minute: '2-digit',
@@ -18,7 +25,9 @@ const price = new Intl.NumberFormat('en-US', {minimumFractionDigits: 2, maximumF
 const shares = new Intl.NumberFormat('en-US', {notation: 'compact', maximumFractionDigits: 1});
 const left = 6, rightGutter = 70;
 
-function drawChart(canvas: HTMLCanvasElement, candles: Candle[], selected: number) {
+function drawChart(canvas: HTMLCanvasElement, candles: Candle[], selected: number,
+                   points: (ChartIndicatorPoint | undefined)[], enabled: ReadonlySet<OverlayKey>,
+                   entrySpot: number | null) {
   const ctx = canvas.getContext('2d');
   const width = canvas.clientWidth, height = canvas.clientHeight;
   if (!ctx || !width || !height || width < rightGutter + left) return;
@@ -49,7 +58,15 @@ function drawChart(canvas: HTMLCanvasElement, candles: Candle[], selected: numbe
   const maxVolume = Math.max(...candles.map(b => 'volume' in b ? b.volume : 0));
   const volumeHeight = maxVolume > 0 ? Math.min(50, height * .15) : 0;
   const priceBottom = bottom - volumeHeight - (volumeHeight ? 12 : 0);
-  const high = Math.max(...candles.map(b => b.high)), low = Math.min(...candles.map(b => b.low));
+  const levels: number[] = entrySpot == null ? [] : [entrySpot];
+  for (const point of points) {
+    if (point) for (const key of enabled) {
+      const value = point[key];
+      if (value != null) levels.push(value);
+    }
+  }
+  const high = Math.max(...candles.map(b => b.high), ...levels);
+  const low = Math.min(...candles.map(b => b.low), ...levels);
   const pad = Math.max((high - low) * .09, .02), min = low - pad, max = high + pad;
   const y = (value: number) => priceBottom - (value - min) / (max - min) * (priceBottom - top);
   const barWidth = (right - left) / candles.length;
@@ -84,6 +101,25 @@ function drawChart(canvas: HTMLCanvasElement, candles: Candle[], selected: numbe
     const labelWidth = ctx.measureText(label).width;
     ctx.fillText(label, Math.max(left, Math.min(column - labelWidth / 2, right - labelWidth)), height - 7);
   }
+  for (const overlay of overlays) {
+    if (!enabled.has(overlay.key)) continue;
+    ctx.beginPath();
+    ctx.strokeStyle = overlay.color;
+    ctx.lineWidth = overlay.key === 'vwap' ? 1.7 : 1.2;
+    ctx.setLineDash([...overlay.dash]);
+    let previousTime = NaN;
+    points.forEach((point, i) => {
+      const value = point?.[overlay.key];
+      if (point == null || value == null) { previousTime = NaN; return; }
+      const time = Date.parse(point.timestamp);
+      if (time - previousTime !== 60_000) ctx.moveTo(x(i) - .5, y(value));
+      ctx.lineTo(x(i), y(value));
+      previousTime = time;
+    });
+    ctx.stroke();
+  }
+  ctx.lineWidth = 1;
+  ctx.setLineDash([]);
   candles.forEach((b, i) => {
     const candleColor = b.close === b.open ? ink : b.close > b.open ? up : down;
     line(x(i), y(b.high), x(i), y(b.low), candleColor);
@@ -104,6 +140,10 @@ function drawChart(canvas: HTMLCanvasElement, candles: Candle[], selected: numbe
     ctx.fillStyle = ink;
     ctx.fillText('VOL', right + 8, bottom - volumeHeight / 2);
   }
+  if (entrySpot != null) {
+    ctx.setLineDash([8, 3]);
+    line(left, y(entrySpot), right, y(entrySpot), color('--chart-entry'));
+  }
   ctx.setLineDash([3, 4]);
   line(left, latestY, right, latestY, marker);
   if (selected >= 0) line(x(selected), top, x(selected), bottom, ink);
@@ -114,23 +154,32 @@ function drawChart(canvas: HTMLCanvasElement, candles: Candle[], selected: numbe
   ctx.fillText(price.format(latest.close), right + 7, latestY + .5, rightGutter - 13);
 }
 
-function Candles({bars, forming, symbol}: {bars: Bar[]; forming: FormingCandle | null; symbol: Symbol}) {
+function Candles({bars, forming, symbol, history, entrySpot}: {
+  bars: Bar[]; forming: FormingCandle | null; symbol: Symbol; history: ChartIndicatorPoint[];
+  entrySpot: number | null;
+}) {
   const ref = useRef<HTMLCanvasElement>(null);
   const [inspected, setInspected] = useState<string | null>(null);
+  const [enabled, setEnabled] = useState<ReadonlySet<OverlayKey>>(() => new Set(overlays.map(o => o.key)));
   const candles = useMemo(() =>
     [...bars.filter(b => b.timestamp !== forming?.timestamp), ...(forming ? [forming] : [])].slice(-120),
   [bars, forming]);
+  const points = useMemo(() => {
+    const historyByTime = new Map(history.map(point => [point.timestamp, point]));
+    return candles.map(candle => 'origin' in candle ? undefined : historyByTime.get(candle.timestamp));
+  }, [candles, history]);
   const index = inspected ? candles.findIndex(b => b.timestamp === inspected) : -1;
   const selected = candles[index] ?? candles.at(-1);
+  const point = index >= 0 ? points[index] : points.at(-1);
   useEffect(() => {
     const canvas = ref.current;
     if (!canvas) return;
-    const draw = () => drawChart(canvas, candles, index);
+    const draw = () => drawChart(canvas, candles, index, points, enabled, entrySpot);
     draw();
     const observer = new ResizeObserver(draw);
     observer.observe(canvas);
     return () => observer.disconnect();
-  }, [candles, index]);
+  }, [candles, index, points, enabled, entrySpot]);
 
   return <div className="candle-view">
     {selected && <div className="chart-readout">
@@ -160,6 +209,19 @@ function Candles({bars, forming, symbol}: {bars: Bar[]; forming: FormingCandle |
         onPointerLeave={() => setInspected(null)}/>
       {!selected && <div className="candle-empty">Waiting for {symbol} market data</div>}
     </div>
+    <div className="overlay-legend" role="group" aria-label="Chart overlays">
+      {overlays.map(({key, name, color, style}) => <button type="button" key={key}
+        aria-label={name} aria-pressed={enabled.has(key)} onClick={() => setEnabled(current => {
+          const next = new Set(current);
+          if (next.has(key)) next.delete(key); else next.add(key);
+          return next;
+        })}>
+        <i aria-hidden="true" style={{borderColor: color, borderTopStyle: style}}/>{name}
+        {enabled.has(key) && point?.[key] != null && <span>{price.format(point[key])}</span>}
+      </button>)}
+      {entrySpot != null && <span className="entry-level" title="Underlying close used for the entry order">
+        <i aria-hidden="true"/>{symbol} entry spot <b>${price.format(entrySpot)}</b></span>}
+    </div>
   </div>;
 }
 
@@ -174,7 +236,9 @@ export function MarketChart({data}: {data: Snapshot}) {
       <div className="price">{latest == null ? '—' : '$' + price.format(latest)}<span>
         {live ? `Trade ${tradeTime.format(new Date(live.timestamp))} ET` : 'Last completed candle'}</span></div>
     </header>
-    <Candles symbol={data.settings.symbol} bars={data.bars} forming={data.forming_candle}/>
+    <Candles symbol={data.settings.symbol} bars={data.bars} forming={data.forming_candle}
+      history={data.indicator_points} entrySpot={data.position?.contract.underlying === data.settings.symbol
+        ? data.position.entry_spot : null}/>
     <div className="chart-sampling-note">{data.forming_candle ? 'Sampled trades form the current candle.' : 'Awaiting the next live trade.'} Signals use completed candles.</div>
     <div className="tape-footer"><span>{data.provider}</span><span>Bar close {closed ? tradeTime.format(closed) + ' ET' : '—'}</span></div>
   </section>;

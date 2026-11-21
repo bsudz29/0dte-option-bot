@@ -1,4 +1,5 @@
 .chart-panel {
+  --chart-entry: #6d3f5d;
   --chart-grid: #e5e6e2;
   --chart-axis: #626873;
   --chart-marker: #3b495e;
@@ -125,6 +126,35 @@
   font-size: 13px;
   pointer-events: none;
 }
+
+.overlay-legend {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 2px 12px;
+  margin: 5px 6px 0;
+}
+
+.overlay-legend button, .overlay-legend .entry-level {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-height: 30px;
+  padding: 1px 2px;
+  color: var(--text);
+  font: 500 11px/1.4 var(--sans);
+}
+
+.overlay-legend button {
+  border: 0;
+  background: transparent;
+}
+
+.overlay-legend button[aria-pressed="false"] { color: var(--muted); text-decoration: line-through; }
+.overlay-legend button[aria-pressed="false"] i { opacity: .45; }
+.overlay-legend button span, .overlay-legend .entry-level b { font: 400 11px/1.4 var(--mono); }
+.overlay-legend i { width: 16px; border-top: 2px solid; }
+.overlay-legend .entry-level i { border-color: var(--chart-entry); border-top-style: dashed; }
 
 .chart-panel .chart-sampling-note {
   padding: 11px 22px 13px;

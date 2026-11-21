@@ -18,6 +18,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
+from .alerts import WebhookAlerts
 from .api import can_backtest
 from .backtest import dataset_path, dataset_records, run_backtest, timestamp
 from .broker import AlpacaPaperBroker, UnconfiguredBroker
@@ -79,8 +80,9 @@ async def engine_service():
     provider = provider_from_env(directory())
     fallback = AlpacaData(key, secret, option_feed=os.getenv("ALPACA_OPTION_FEED", "indicative"))
     try:
-        await run_engine(store, broker, provider, stop, fallback=fallback,
-                         allow_indicative=os.getenv("ALLOW_INDICATIVE_PAPER", "false").lower() == "true")
+        async with WebhookAlerts.from_env() as alerts:
+            await run_engine(store, broker, provider, stop, fallback=fallback, alerts=alerts,
+                             allow_indicative=os.getenv("ALLOW_INDICATIVE_PAPER", "false").lower() == "true")
     finally:
         await provider.close()
         await fallback.close()

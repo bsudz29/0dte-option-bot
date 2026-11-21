@@ -173,6 +173,7 @@ def create_app(directory: str | Path | None = None, *, password: str | None = No
                 "symbol": symbol,
                 **{name: getattr(market, name) for name in ("market_connected", "market_error", "skip_reason")},
                 "bars": [bar.model_dump(mode="json") for bar in market.bars],
+                "indicator_points": [point.model_dump(mode="json") for point in market.indicator_points],
                 "last_bar": market.last_bar.model_dump(mode="json") if market.last_bar else None,
                 "bias": market.bias.model_dump(mode="json"),
                 "live_quote": market.live_quote.model_dump(mode="json") if market.live_quote else None,
@@ -185,7 +186,8 @@ def create_app(directory: str | Path | None = None, *, password: str | None = No
         markets = {symbol: market_snapshot(symbol, state if symbol == state.settings.symbol
                                           else state.markets.get(symbol, MarketState()))
                    for symbol in state.settings.enabled_symbols}
-        return {**state.model_dump(mode="json"), **markets[state.settings.symbol], "markets": markets,
+        shared = state.model_dump(mode="json", exclude={"bars", "indicator_points", "markets"})
+        return {**shared, **markets[state.settings.symbol], "markets": markets,
                 "equity": state.equity, "day_pnl": state.day_pnl,
                 "unrealized": state.unrealized, "engine_stale": stale,
                 "server_time": now_utc().isoformat(), "backtest_allowed": allowed,

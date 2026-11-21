@@ -9,7 +9,8 @@ from pathlib import Path
 from zero_dte.api import create_app
 from zero_dte.broker import ReplayBroker
 from zero_dte.engine import Engine
-from zero_dte.models import Bar, Bias, Contract, Position, SpotQuote, now_utc
+from zero_dte.models import Bar, Bias, ChartIndicatorPoint, Contract, Position, SpotQuote, now_utc
+from zero_dte.rules import ET
 
 root = Path(tempfile.mkdtemp(prefix="zero-dte-ui-"))
 app = create_app(root, password="browser-test-password", frontend=Path("frontend/dist"))
@@ -19,12 +20,15 @@ live_price: float | None = None
 s = engine.state
 s.provider, s.feed_quality = "Browser test fixture", "synthetic"
 s.connected, s.reconciled = True, True
-start = now_utc().replace(second=0, microsecond=0) - timedelta(minutes=240)
+start = (now_utc().astimezone(ET) - timedelta(days=1)).replace(hour=9, minute=30, second=0, microsecond=0)
+while start.weekday() >= 5:
+    start -= timedelta(days=1)
 for i in range(200):
     c = 715 + math.sin(i / 13) * .4 + i * .003
     bar = Bar(timestamp=start + timedelta(minutes=i), open=c - .02, high=c + .04,
               low=c - .05, close=c, volume=100000)
     s.bias = engine.indicator.update(bar)
+    s.indicator_points.append(ChartIndicatorPoint.from_bias(bar, s.bias))
     s.bars.append(bar)
     s.last_bar = bar
 s.heartbeat = now_utc()
@@ -73,7 +77,7 @@ async def open_position():
     at = now_utc()
     c = Contract(symbol=f"SPY{at:%y%m%d}C00715000", kind="call", strike=715,
                  expiration=at.date(), known_at=at)
-    s.position = Position(contract=c, entry_price=.5, entry_time=at, entry_fee=.03,
+    s.position = Position(contract=c, entry_price=.5, entry_spot=715.125, entry_time=at, entry_fee=.03,
                           settings=s.settings.model_copy(deep=True),
                           config_version=s.config_version, high_bid=.55, last_bid=.54)
     broker.held[c.symbol] = 1

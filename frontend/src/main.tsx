@@ -118,7 +118,9 @@ function Overview({data}: {data: Snapshot}) {
     {p ? <div className="position-content"><div className="position-title"><strong>{p.contract.underlying} {p.contract.strike} {p.contract.kind}</strong><span className="mono">{dollars(data.unrealized)}</span></div>
       <p className={`small ${data.position_quote_stale ? 'warning' : 'muted'}`}>{data.position_quote_stale ? 'Bid unavailable or stale — P&L uses the last observed bid.' : `Bid updated ${Math.max(0, Math.round(data.position_quote_age_seconds || 0))}s ago.`}</p>
       <dl className="position-grid"><div><dt>Entry</dt><dd className="mono">{dollars(p.entry_price)}</dd></div><div><dt>Last bid</dt><dd className="mono">{dollars(p.last_bid)}</dd></div>
-      <div><dt>Trailing stop</dt><dd>{p.trailing_active ? 'Active' : 'Waiting for activation'}</dd></div><div><dt>Config</dt><dd>Version {p.config_version}</dd></div></dl>
+      <div><dt>Trailing stop</dt><dd>{p.trailing_active ? 'Active' : 'Waiting for activation'}</dd></div><div><dt>Config</dt><dd>Version {p.config_version}</dd></div>
+      {p.settings.break_even_activation_pct != null && <div><dt>Break-even stop</dt><dd>{p.break_even_active ? 'Active' : `Arms at +${p.settings.break_even_activation_pct}%`}</dd></div>}
+      {p.settings.take_profit_pct != null && <div><dt>Take profit</dt><dd>+{p.settings.take_profit_pct}%</dd></div>}</dl>
       <p className="muted small">Entered {clock(p.entry_time)} ET · Max hold {p.settings.max_hold_minutes} min</p></div>
     : <div className="empty-position"><span className="empty-dash" aria-hidden="true">—</span><strong>No open position</strong>{data.order && <p>{data.order.side} order {data.order.status} · Awaiting broker confirmation</p>}</div>}
     <div className="signal-note"><span className="small muted">Latest decision</span><p>{data.skip_reason}</p></div>
@@ -168,9 +170,10 @@ function Strategy({data, save, busy}: {data: Snapshot; save: (settings: Settings
     if (!dirty) { setDraft({...data.pending_settings || data.settings}); setVersion(data.settings_revision); }
   }, [data.settings_revision, data.pending_settings, dirty]);
   function field<K extends keyof Settings>(key: K, value: Settings[K]) {setDraft(v => ({...v, [key]: value})); setDirty(true);}
-  function number(key: keyof Settings, label: string, min: number, max: number, step = 1, suffix = '') {
-    return <label className="field" key={key} htmlFor={key}>{label}<div className="input-unit"><input id={key} type="number" min={min} max={max} step={step} required value={String(draft[key])}
-      onChange={e => field(key, e.target.value === '' ? '' as never : Number(e.target.value) as never)}/><span>{suffix}</span></div></label>;
+  function number(key: keyof Settings, label: string, min: number, max: number, step = 1, suffix = '', optional = false) {
+    return <label className="field" key={key} htmlFor={key}>{label}<div className="input-unit"><input id={key} type="number" min={min} max={max} step={step} required={!optional}
+      placeholder={optional ? 'Off' : undefined} value={String(draft[key] ?? '')}
+      onChange={e => field(key, e.target.value !== '' ? Number(e.target.value) : optional ? null : '')}/><span>{suffix}</span></div></label>;
   }
   const stale = dirty && data.settings_revision !== version;
   return <form className="strategy-form" onSubmit={async e => {e.preventDefault(); try {await save(draft); setDirty(false);} catch { /* The parent announces server errors; keep edits. */ }}}>
@@ -199,7 +202,10 @@ function Strategy({data, save, busy}: {data: Snapshot; save: (settings: Settings
     <section className="panel"><div className="panel-head"><h2>Exit rules</h2></div><div className="fields">
       {number('initial_stop_pct', 'Initial stop below entry', 1, 80, .1, '%')}{number('trailing_activation_pct', 'Profit to activate trail', 1, 200, .1, '%')}
       {number('trailing_distance_pct', 'Distance below highest bid', 1, 50, .1, '%')}{number('max_hold_minutes', 'Maximum holding time', 1, 60, 1, 'min')}
-    </div><div className="panel-note">Opposite bias and the closing cutoff also trigger an exit.</div></section>
+      {number('exit_buffer_cents', 'Sell limit buffer below bid', 0, .05, .01, '$')}
+      {number('take_profit_pct', 'Take profit at gain', 5, 200, .1, '%', true)}
+      {number('break_even_activation_pct', 'Gain to arm break-even stop', 5, 50, .1, '%', true)}
+    </div><div className="panel-note">The sell buffer is dollars per share. Leave an optional exit percentage blank to turn it off. Opposite bias and the closing cutoff also trigger an exit.</div></section>
     <section className="panel"><div className="panel-head"><h2>Session & indicators</h2></div><div className="fields">
       {(['entry_start', 'entry_end', 'flatten_time'] as const).map((key, i) => <label className="field" key={key} htmlFor={key}>{['Start entries · ET', 'Stop entries · ET', 'Begin closing · ET'][i]}<input type="time" id={key} required value={draft[key]} onChange={e => field(key, e.target.value)}/></label>)}
       {number('lookback', 'Trend lookback', 20, 200, 1, 'bars')}{number('momentum_bars', 'Momentum window', 2, 10, 1, 'bars')}

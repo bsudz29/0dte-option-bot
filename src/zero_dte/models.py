@@ -47,6 +47,9 @@ class Settings(Model):
     initial_stop_pct: float = Field(15, ge=1, le=80)
     trailing_activation_pct: float = Field(15, ge=1, le=200)
     trailing_distance_pct: float = Field(10, ge=1, le=50)
+    take_profit_pct: float | None = Field(None, ge=5, le=200)
+    break_even_activation_pct: float | None = Field(None, ge=5, le=50)
+    exit_buffer_cents: float = Field(0, ge=0, le=.05, description="Dollars per option share below bid")
     max_hold_minutes: int = Field(10, ge=1, le=60)
     entry_start: str = "09:35"
     entry_end: str = "15:30"
@@ -219,6 +222,19 @@ class EntryAlignment(Model):
     reasons: list[str] = Field(default_factory=list)
 
 
+class ChartIndicatorPoint(Model):
+    timestamp: datetime
+    vwap: float | None
+    ema9: float | None
+    ema20: float | None
+    ema50: float | None
+
+    @classmethod
+    def from_bias(cls, bar: Bar, bias: Bias) -> ChartIndicatorPoint:
+        return cls(timestamp=bar.timestamp, vwap=bias.vwap, ema9=bias.ema9,
+                   ema20=bias.ema20, ema50=bias.ema50)
+
+
 class Order(Model):
     client_id: str
     symbol: str
@@ -232,6 +248,7 @@ class Order(Model):
     updated_at: datetime
     reason: str = ""
     signal_id: str | None = None
+    entry_spot: float | None = Field(None, gt=0)
 
     @property
     def terminal(self) -> bool:
@@ -241,12 +258,14 @@ class Order(Model):
 class Position(Model):
     contract: Contract
     entry_price: float
+    entry_spot: float | None = Field(None, gt=0)
     entry_time: datetime
     entry_fee: float
     settings: Settings
     config_version: int
     high_bid: float = 0
     trailing_active: bool = False
+    break_even_active: bool = False
     last_bid: float | None = None
     last_quote_at: datetime | None = None
 
@@ -266,6 +285,7 @@ class MarketState(Model):
     previous_qualifying: bool = False
     previous_direction: str = "flat"
     bars: list[Bar] = Field(default_factory=list)
+    indicator_points: list[ChartIndicatorPoint] = Field(default_factory=list, max_length=360)
     live_quote: SpotQuote | None = None
     forming_candle: FormingCandle | None = None
     live_quote_error: str | None = None

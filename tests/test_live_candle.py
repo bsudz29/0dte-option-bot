@@ -37,13 +37,13 @@ def test_samples_move_display_without_changing_signals(tmp_path):
     assert engine.state.forming_candle.observations == 1
 
 
-async def test_official_closed_bar_replaces_sample_without_extra_indicator_update(tmp_path):
+async def test_official_closed_bar_replaces_sample_without_extra_indicator_update(tmp_path, at):
     engine = Engine(Store(tmp_path), ReplayBroker())
-    moment = now_utc().replace(second=0, microsecond=0)-timedelta(minutes=1)
+    moment = at.replace(second=0, microsecond=0)-timedelta(minutes=1)
     sample_at = moment+timedelta(seconds=20)
     engine.observe_spot(SpotQuote(price=710, timestamp=sample_at, source="fixture"), sample_at)
     official = Bar(timestamp=moment, open=711, high=713, low=710, close=712, volume=1000)
-    await engine.on_bar(official, now_utc(), [], {}, entries=False)
+    await engine.on_bar(official, at, [], {}, entries=False)
     assert engine.state.forming_candle is None
     assert engine.state.last_bar == official
     assert len(engine.indicator.bars) == 1

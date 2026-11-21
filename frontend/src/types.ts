@@ -10,6 +10,9 @@ export type Settings = {
   max_premium: number;
   daily_loss_limit: number;
   initial_stop_pct: number;
+  exit_buffer_cents: number;
+  take_profit_pct: number | null;
+  break_even_activation_pct: number | null;
   trailing_activation_pct: number;
   trailing_distance_pct: number;
   max_hold_minutes: number;
@@ -25,6 +28,8 @@ export type Settings = {
   quote_max_age_seconds: number;
 };
 export type Bar = {symbol: Symbol; timestamp: string; open: number; high: number; low: number; close: number; volume: number};
+export type ChartIndicatorPoint = {timestamp: string; vwap: number | null; ema9: number | null;
+  ema20: number | null; ema50: number | null};
 export type SpotQuote = {symbol: Symbol; price: number; timestamp: string; source: string; quality: string};
 export type FormingCandle = {timestamp: string; open: number; high: number; low: number;
   close: number; updated_at: string; observations: number; origin: 'sampled_trades'};
@@ -63,17 +68,18 @@ export type Snapshot = {
   error: string | null; skip_reason: string; heartbeat: string | null; engine_stale: boolean;
   live_quote: SpotQuote | null; forming_candle: FormingCandle | null;
   live_quote_fresh: boolean; live_quote_age_seconds: number | null; live_quote_error: string | null;
-  last_bar: Bar | null; bars: Bar[]; bias: Bias; commands: Command[];
+  last_bar: Bar | null; bars: Bar[]; indicator_points: ChartIndicatorPoint[]; bias: Bias; commands: Command[];
   entry_alignment: EntryAlignment; market_bar_age_seconds: number | null; market_bar_stale: boolean;
   trades: {payload: Trade}[]; jobs: Job[]; backtest_allowed: boolean; backtest_reason: string;
   position: null | {contract: {symbol: string; underlying: Symbol; kind: string; strike: number; expiration: string};
-    entry_price: number; entry_time: string; trailing_active: boolean; high_bid: number;
+    entry_price: number; entry_spot: number | null; entry_time: string; trailing_active: boolean;
+    break_even_active: boolean; high_bid: number;
     last_bid: number | null; settings: Settings; config_version: number};
   order: null | {symbol: string; side: string; status: string; limit_price: number};
 };
 
 export type MarketSnapshot = Pick<Snapshot,
-  'last_bar' | 'bars' | 'bias' | 'live_quote' | 'forming_candle' | 'live_quote_error' |
+  'last_bar' | 'bars' | 'indicator_points' | 'bias' | 'live_quote' | 'forming_candle' | 'live_quote_error' |
   'live_quote_fresh' | 'live_quote_age_seconds' | 'entry_alignment' |
   'market_bar_age_seconds' | 'market_bar_stale' | 'skip_reason'> & {
     symbol: Symbol; market_connected: boolean; market_error: string | null;

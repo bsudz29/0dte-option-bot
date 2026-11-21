@@ -9,7 +9,7 @@ from pathlib import Path
 from .broker import ReplayBroker
 from .engine import Engine
 from .models import SUPPORTED_SYMBOLS, Bar, Contract, EngineState, Quote, Settings, money
-from .rules import ET, entry_block, qualifying
+from .rules import ET, choose_contract, eligible_contracts, qualifying
 
 
 class ReplayStore:
@@ -105,6 +105,12 @@ async def run_backtest(path: Path, config: Settings, *, latency_ms: int = 250,
         first_at = first_at or at
         last_at = at
         previous_at = at
+        active_symbol = s.position.contract.symbol if s.position else s.order.symbol if s.order else None
+        if active_symbol:
+            active_quote = quotes.get(active_symbol)
+            max_age = (s.position.settings if s.position else config).quote_max_age_seconds
+            if not active_quote or not active_quote.valid or not active_quote.fresh(at, max_age):
+                coverage_gaps += 1
         if len(broker.orders) > 64:
             broker.orders = {k: o for k, o in broker.orders.items() if not o.terminal or (
                 s.order and k == s.order.client_id
@@ -154,8 +160,8 @@ async def run_backtest(path: Path, config: Settings, *, latency_ms: int = 250,
                 raise ValueError(f"Bar events must occur at candle close at line {number}")
             previous = s.last_bar
             entries = not record.get("warmup", False)
-            could_enter = entry_block(s, at) is None
-            await engine.on_bar(bar, at, list(contracts.values()), quotes, entries=entries)
+            setup = await engine.on_bar(bar, at, list(contracts.values()), quotes,
+                                        entries=entries, defer_entry=True)
             # Rejected bars leave the engine on the previous accepted candle and bias.
             evaluated = entries and s.last_bar is not previous
             signal = evaluated and qualifying(config, s.bias, bar, previous)
@@ -167,22 +173,25 @@ async def run_backtest(path: Path, config: Settings, *, latency_ms: int = 250,
                 if len(signals) < 200:
                     signals.append({"at": at.isoformat(), "direction": s.bias.direction,
                                     "conviction": s.bias.conviction})
-                if could_enter:
-                    kind_needed = "call" if s.bias.direction == "long" else "put"
-                    eligible = [c for c in contracts.values() if c.kind == kind_needed
-                                and c.expiration == day and c.tradable and c.multiplier == 100
-                                and abs(c.strike - bar.close) / bar.close * 100
-                                <= config.max_strike_distance_pct]
+                if setup is not None:
+                    eligible = eligible_contracts(list(contracts.values()), direction=s.bias.direction,
+                                                  spot=bar.close, at=at, state=s)
+                    selected = choose_contract(eligible, quotes, direction=s.bias.direction,
+                                               spot=bar.close, at=at, state=s)
+                    if selected:
+                        # A farther strike cannot displace the selected candidate. Equal
+                        # distances still need quotes because spread breaks that tie.
+                        distance = abs(selected[0].strike - bar.close)
+                        eligible = [c for c in eligible
+                                    if abs(c.strike - bar.close) <= distance + 1e-9]
                     if not eligible or any(
                         c.symbol not in quotes or not quotes[c.symbol].fresh(
                             at, config.quote_max_age_seconds
-                        ) or quotes[c.symbol].ask < quotes[c.symbol].bid for c in eligible
+                        ) or not quotes[c.symbol].valid for c in eligible
                     ):
                         coverage_gaps += 1
-            if s.position:
-                q = quotes.get(s.position.contract.symbol)
-                if not q or not q.fresh(at, config.quote_max_age_seconds):
-                    coverage_gaps += 1
+            if setup is not None:
+                await engine.enter_setups([setup], at, {underlying: list(contracts.values())}, quotes)
             if evaluated:
                 skips[s.skip_reason] += 1
             await engine.manage(quotes, at)

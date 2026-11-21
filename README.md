@@ -45,6 +45,8 @@ not direct state writes, and an open position retains its entry configuration.
 - Readiness requires at least the greater of 50 bars and the trend lookback. Alignment
   also waits for 11 valid current-session VWAP samples; this counter survives restarts.
 - Initial stop 15%; trail activates at +15%, follows highest bid by 10%; maximum hold 10 min.
+- Optional take-profit and fee-adjusted break-even exits are available in Strategy.
+  They default to off. The sell-limit buffer defaults to $0.00 per option share.
 - No daily trade-count cap by default; the daily loss trigger can halt entries.
 - Five-minute default cooldown. No same-signal duplicate entries.
 - A confirmed canceled or expired, unfilled buy can retry once on a later qualifying
@@ -173,7 +175,14 @@ forming candles, signal state, and same-day contract discovery. Use the market t
 to change the chart being viewed. Chart selection does not change trading settings.
 
 The $200 internal budget, daily loss trigger, cooldown, entry count, and one open
-position or unresolved order apply across the whole account. The engine evaluates
-markets in their saved order, using the first eligible setup that passes every check.
+position or unresolved order apply across the whole account. The first completed bar
+starts a 750 ms window for that minute's setups. Candidates rank by conviction, then
+option spread percentage, with deterministic symbol ties. Late feeds still update
+their charts and indicators but cannot enter a minute whose ranking has closed.
 Same-day expiration must appear in the provider's actual chain calendar. An unavailable
 market records its own data error while the remaining enabled feeds continue polling.
+
+The chart overlays VWAP and EMA 9/20/50 using saved completed-bar calculations.
+An open position can show its underlying signal-candle close as an entry spot guide.
+Optional headless fill, halt, and reconciliation alerts are configured privately in
+`.env`; see [operations](docs/OPERATIONS.md#webhook-alerts).

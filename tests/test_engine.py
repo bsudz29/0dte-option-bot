@@ -162,3 +162,66 @@ def test_command_ids_are_idempotent_and_conflicts_fail(tmp_path):
     assert store.command(identifier, "pause", {})["id"] == identifier
     with pytest.raises(ValueError):
         store.command(identifier, "resume", {})
+
+
+async def test_alerts_follow_durable_fills_and_halt_transitions(setup, contract, at, quote):
+    store, broker, engine = setup
+    class Sink:
+        def __init__(self):
+            self.messages = []
+        def enqueue(self, message):
+            # The notification observes the already-committed ledger.
+            saved, _ = store.load()
+            self.messages.append((message, saved.position is not None, saved.realized))
+    sink = Sink()
+    engine.alerts = sink
+    await filled_entry(engine, broker, contract, at)
+    assert len(sink.messages) == 1 and sink.messages[0][1]
+    await engine.poll_order(at)
+    assert len(sink.messages) == 1
+    await engine.place(contract, 'sell', .6, at, 'Take profit')
+    broker.fill(engine.state.order.client_id, .6, at+timedelta(seconds=1))
+    await engine.poll_order(at+timedelta(seconds=1))
+    assert len(sink.messages) == 2 and not sink.messages[-1][1]
+    assert '+9.94' in sink.messages[-1][0]
+    engine.state.session_date = at.date().isoformat()
+    engine.state.realized = -21
+    await engine.manage({}, at)
+    await engine.manage({}, at+timedelta(seconds=1))
+    assert len(sink.messages) == 3
+    assert 'daily loss halt' in sink.messages[-1][0]
+    class BrokenSink:
+        def enqueue(self, _):
+            raise RuntimeError('unavailable')
+    engine.alerts = BrokenSink()
+    engine.notify('A failed notification cannot break broker management')
+
+
+async def test_reconciliation_alerts_once_per_failure_episode(tmp_path, at, monkeypatch):
+    import asyncio
+
+    from zero_dte.engine import run_engine
+    stop = asyncio.Event()
+    class FailedBroker(ReplayBroker):
+        attempts = 0
+        async def positions(self):
+            self.attempts += 1
+            if self.attempts >= 3:
+                stop.set()
+            raise RuntimeError('sensitive broker response')
+    class Sink:
+        messages = []
+        def enqueue(self, message):
+            self.messages.append(message)
+    class Data:
+        name, quality = 'notification fixture', 'real'
+        async def bars(self, *_):
+            return []
+        async def quotes(self, *_):
+            return {}
+    sink = Sink()
+    monkeypatch.setattr('zero_dte.engine.now_utc', lambda: at)
+    await asyncio.wait_for(run_engine(Store(tmp_path), FailedBroker(), Data(), stop, alerts=sink), 6)
+    assert len(sink.messages) == 1
+    assert 'reconciliation failed' in sink.messages[0]
+    assert 'sensitive' not in sink.messages[0]

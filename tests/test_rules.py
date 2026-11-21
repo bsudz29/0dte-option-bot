@@ -4,7 +4,16 @@ import pytest
 from pydantic import ValidationError
 
 from zero_dte.models import Bar, Bias, EngineState, Position, Settings
-from zero_dte.rules import ET, choose_contract, entry_block, exit_reason, qualifying, session_times
+from zero_dte.rules import (
+    ET,
+    buffered_exit_limit,
+    choose_contract,
+    eligible_contracts,
+    entry_block,
+    exit_reason,
+    qualifying,
+    session_times,
+)
 
 
 def position(contract, at):
@@ -170,3 +179,123 @@ def test_daily_count_defaults_to_unlimited_and_old_caps_still_load():
     for invalid in [-1, 0, 51]:
         with pytest.raises(ValidationError):
             Settings(max_entries_per_day=invalid)
+
+
+def test_optional_exit_settings_default_off_for_existing_positions(contract, at):
+    raw = position(contract, at).model_dump()
+    raw.pop("break_even_active")
+    for key in ("exit_buffer_cents", "take_profit_pct", "break_even_activation_pct"):
+        raw["settings"].pop(key)
+    legacy = Position.model_validate(raw)
+    assert not legacy.break_even_active
+    assert legacy.settings.exit_buffer_cents == 0
+    assert legacy.settings.take_profit_pct is None
+    assert legacy.settings.break_even_activation_pct is None
+
+
+@pytest.mark.parametrize("field,low,high", [("exit_buffer_cents", 0, .05),
+                                             ("break_even_activation_pct", 5, 50),
+                                             ("take_profit_pct", 5, 200)])
+def test_exit_settings_validate_boundaries(field, low, high):
+    assert getattr(Settings(**{field: low}), field) == low
+    assert getattr(Settings(**{field: high}), field) == high
+    for invalid in (low - .001, high + .001):
+        with pytest.raises(ValidationError):
+            Settings(**{field: invalid})
+
+
+@pytest.mark.parametrize("bid,tick,buffer,target", [(.29, .01, .01, .28), (.49, .01, 0, .49),
+                                                    (.55, .05, .01, .50), (.01, .01, .05, .01)])
+def test_sell_buffer_is_subtracted_before_tick_rounding(bid, tick, buffer, target):
+    assert buffered_exit_limit(bid, tick, buffer) == target
+
+
+@pytest.mark.parametrize("ask,bid,tick,buffer,loss", [
+    (.50, .49, .01, 0, 8.06),       # First stop tick at or below .425 is .42.
+    (.50, .49, .01, .02, 10.06),    # Buffered modeled sale at .40.
+    (.501, .50, .05, .02, 15.06),   # Pay up to .55. Stop bid .45, buffered limit .40.
+    (.05, .05, .05, .02, 5.06),     # Below the one-tick entry there is no executable bid.
+])
+def test_entry_risk_uses_executable_ticks_and_fees(at, contract, quote, ask, bid, tick, buffer, loss):
+    contract = contract.model_copy(update={"tick": tick})
+    quote = quote.model_copy(update={"ask": ask, "bid": bid})
+    state = EngineState(settings=Settings(exit_buffer_cents=buffer, daily_loss_limit=loss))
+    args = dict(direction="long", spot=715, at=at, state=state)
+    assert choose_contract([contract], {contract.symbol: quote}, **args)
+    state.realized = -.01
+    assert choose_contract([contract], {contract.symbol: quote}, **args) is None
+
+
+def test_metadata_universe_orders_equidistant_strikes_without_requiring_quotes(at, contract):
+    def variant(symbol, strike, **updates):
+        return contract.model_copy(update={"symbol": symbol, "strike": strike, **updates})
+    contracts = [variant("Z", 714), variant("Far", 750), variant("A", 716), contract,
+                 variant("Unknown", 715, known_at=at+timedelta(seconds=1)),
+                 variant("Wrong market", 715, underlying="IWM"), variant("Other side", 715, kind="put")]
+    result = eligible_contracts(contracts, direction="long", spot=715, at=at,
+                                state=EngineState(settings=Settings(max_strike_distance_pct=2)))
+    assert [c.symbol for c in result] == [contract.symbol, "A", "Z"]
+
+
+@pytest.mark.parametrize("flatten,daily,hours,minutes,side,bid,reason", [
+    (True, True, 6, 0, "short", .42, "Flatten requested"),
+    (False, True, 6, 0, "short", .42, "Daily loss limit"),
+    (False, False, 6, 0, "short", .42, "Session cutoff"),
+    (False, False, 0, 10, "short", .42, "Maximum holding time"),
+    (False, False, 0, 1, "short", .42, "Opposite bias"),
+    (False, False, 0, 1, "flat", .42, "Initial stop"),
+    (False, False, 0, 1, "flat", .53, "Break-even stop"),
+    (False, False, 0, 1, "flat", .60, "Trailing stop"),
+    (False, False, 0, 1, "flat", .73, "Take profit"),
+])
+def test_exit_precedence(at, contract, quote, flatten, daily, hours, minutes, side, bid, reason):
+    p = position(contract, at)
+    p.settings = Settings(break_even_activation_pct=10, take_profit_pct=10, exit_buffer_cents=.02)
+    p.break_even_active = p.trailing_active = True
+    p.high_bid = .80
+    now = at + timedelta(hours=hours, minutes=minutes)
+    quote = quote.model_copy(update={"bid": bid, "ask": bid + .01, "timestamp": now})
+    assert exit_reason(p, quote, now, Bias(direction=side), flatten=flatten, daily_halt=daily) == reason
+
+
+def test_take_profit_uses_fresh_bid_at_configured_gain(at, contract, quote):
+    p = position(contract, at)
+    p.settings = Settings(take_profit_pct=12)
+    q = quote.model_copy(update={"bid": .55, "ask": .60})
+    assert exit_reason(p, q, at, Bias()) is None
+    q = q.model_copy(update={"bid": .56})
+    assert exit_reason(p, q, at+timedelta(seconds=11), Bias()) is None
+    assert exit_reason(p, q, at, Bias()) == "Take profit"
+    assert exit_reason(position(contract, at), q, at, Bias()) is None
+
+
+async def test_persisted_break_even_prices_exit_using_position_fees_and_buffer(tmp_path, at, contract, quote):
+    from zero_dte.broker import ReplayBroker
+    from zero_dte.engine import Engine
+    from zero_dte.storage import Store
+
+    broker, store = ReplayBroker(), Store(tmp_path)
+    engine = Engine(store, broker)
+    p = position(contract, at)
+    p.settings = Settings(break_even_activation_pct=16, estimated_fee_per_side=.46, exit_buffer_cents=.02)
+    p.entry_fee = .57
+    engine.state.position = p
+    broker.held[contract.symbol] = 1
+    # A stale quote cannot arm either stop. A fresh bid at exactly +16% can.
+    q = quote.model_copy(update={"bid": .58, "ask": .59})
+    await engine.manage({contract.symbol: q}, at+timedelta(seconds=11))
+    assert not p.break_even_active
+    now = at + timedelta(seconds=12)
+    await engine.manage({contract.symbol: q.model_copy(update={"timestamp": now})}, now)
+    assert p.break_even_active and not engine.state.order
+
+    restored = Engine(store, broker)
+    assert restored.state.position.break_even_active
+    await restored.reconcile()
+    # Entry .50 plus $1.03 in round-trip fees ($.0103/share) rounds UP to .52.
+    # A .02 buffer moves the protective bid trigger to .54.
+    await restored.manage({contract.symbol: q.model_copy(update={"bid": .55, "timestamp": now})}, now)
+    assert restored.state.order is None
+    await restored.manage({contract.symbol: q.model_copy(update={"bid": .54, "timestamp": now})}, now)
+    order = restored.state.order
+    assert (order.side, order.reason, order.limit_price) == ("sell", "Break-even stop", .52)

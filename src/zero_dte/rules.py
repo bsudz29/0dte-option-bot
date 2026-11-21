@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from datetime import date, datetime, timedelta
+from decimal import Decimal
 from functools import lru_cache
 from zoneinfo import ZoneInfo
 
@@ -128,33 +129,57 @@ def entry_block(state: EngineState, at: datetime, *, allow_indicative: bool = Fa
     return None
 
 
+def eligible_contracts(
+    contracts: list[Contract], *, direction: str, spot: float,
+    at: datetime, state: EngineState, symbol: str | None = None,
+) -> list[Contract]:
+    """The metadata-only universe shared by live selection and replay coverage."""
+    c = state.settings
+    kind = "call" if direction == "long" else "put"
+    expiry = at.astimezone(ET).date()
+    eligible = [contract for contract in contracts
+                if contract.tradable and contract.multiplier == 100 and contract.kind == kind
+                and contract.underlying == (symbol or c.symbol) and contract.expiration == expiry
+                and (contract.known_at is None or contract.known_at <= at)
+                and abs(contract.strike - spot) / spot * 100 <= c.max_strike_distance_pct]
+    return sorted(eligible, key=lambda contract: (abs(contract.strike - spot), contract.symbol))
+
+
+def _price_after_change(price: float, percent: float) -> float:
+    return float(Decimal(str(price)) * (1 + Decimal(str(percent)) / 100))
+
+
+def buffered_exit_limit(bid: float, tick: float, buffer: float) -> float:
+    """Subtract dollars per option share and floor to a positive contract tick."""
+    target = Decimal(str(bid)) - Decimal(str(buffer))
+    return max(tick, tick_price(float(target), tick, buy=False))
+
+
 def choose_contract(
     contracts: list[Contract], quotes: dict[str, Quote], *, direction: str, spot: float,
     at: datetime, state: EngineState, symbol: str | None = None,
 ) -> tuple[Contract, Quote] | None:
     c = state.settings
     available = 200 + state.realized
-    kind = "call" if direction == "long" else "put"
     candidates = []
-    for contract in contracts:
+    for contract in eligible_contracts(contracts, direction=direction, spot=spot, at=at,
+                                       state=state, symbol=symbol):
         q = quotes.get(contract.symbol)
-        if (not contract.tradable or contract.multiplier != 100 or contract.kind != kind
-            or contract.underlying != (symbol or c.symbol) or contract.expiration != at.astimezone(ET).date()
-            or (contract.known_at is not None and contract.known_at > at)):
-            continue
-        distance = abs(contract.strike - spot) / spot * 100
-        if distance > c.max_strike_distance_pct or q is None or not q.valid:
-            continue
-        if not q.fresh(at, c.quote_max_age_seconds):
+        if q is None or not q.valid or not q.fresh(at, c.quote_max_age_seconds):
             continue
         spread, mid = q.ask - q.bid, (q.ask + q.bid) / 2
-        premium = money(tick_price(q.ask, contract.tick, buy=True) * 100)
-        planned_loss = premium * c.initial_stop_pct / 100 + 2 * c.estimated_fee_per_side
+        entry_price = tick_price(q.ask, contract.tick, buy=True)
+        premium = money(entry_price * contract.multiplier)
+        # Model the first quoted tick crossing the stop. A gap or unfilled exit can cost more.
+        stop_bid = tick_price(_price_after_change(entry_price, -c.initial_stop_pct), contract.tick, buy=False)
+        # Below the minimum tick, there is no positive bid on which to trigger the stop.
+        stop_limit = buffered_exit_limit(stop_bid, contract.tick, c.exit_buffer_cents) if stop_bid > 0 else 0
+        planned_loss = money((entry_price - stop_limit) * contract.multiplier) + 2 * c.estimated_fee_per_side
         if (spread > c.max_spread_absolute + 1e-9 or spread / mid * 100 > c.max_spread_pct
             or premium > c.max_premium or premium + 2 * c.estimated_fee_per_side > available
-            or planned_loss > c.daily_loss_limit + state.day_pnl):
+            or planned_loss > c.daily_loss_limit + state.day_pnl + 1e-9):
             continue
-        candidates.append((distance, spread, contract.symbol, contract, q))
+        candidates.append((abs(contract.strike - spot), spread, contract.symbol, contract, q))
     return min(candidates, key=lambda item: item[:3])[3:] if candidates else None
 
 
@@ -179,12 +204,21 @@ def exit_reason(position: Position, quote: Quote | None, at: datetime, bias: Bia
     position.high_bid = max(position.high_bid, quote.bid)
     position.last_bid = quote.bid
     position.last_quote_at = quote.timestamp
-    if quote.bid >= position.entry_price * (1 + c.trailing_activation_pct / 100):
+    if quote.bid >= _price_after_change(position.entry_price, c.trailing_activation_pct):
         position.trailing_active = True
-    if quote.bid <= position.entry_price * (1 - c.initial_stop_pct / 100) + 1e-9:
+    if (c.break_even_activation_pct is not None
+        and quote.bid >= _price_after_change(position.entry_price, c.break_even_activation_pct)):
+        position.break_even_active = True
+    if quote.bid <= _price_after_change(position.entry_price, -c.initial_stop_pct):
         return "Initial stop"
-    if position.trailing_active and quote.bid <= position.high_bid * (
-        1 - c.trailing_distance_pct / 100
-    ) + 1e-9:
+    if position.break_even_active:
+        fees = Decimal(str(position.entry_fee)) + Decimal(str(c.estimated_fee_per_side))
+        cost = Decimal(str(position.entry_price)) + fees / position.contract.multiplier
+        break_even = tick_price(float(cost), position.contract.tick, buy=True)
+        if buffered_exit_limit(quote.bid, position.contract.tick, c.exit_buffer_cents) <= break_even:
+            return "Break-even stop"
+    if position.trailing_active and quote.bid <= _price_after_change(position.high_bid, -c.trailing_distance_pct):
         return "Trailing stop"
+    if c.take_profit_pct is not None and quote.bid >= _price_after_change(position.entry_price, c.take_profit_pct):
+        return "Take profit"
     return None
