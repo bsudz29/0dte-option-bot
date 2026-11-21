@@ -180,7 +180,8 @@ def create_app(directory: str | Path | None = None, *, password: str | None = No
                 "live_quote_error": market.live_quote_error,
                 "live_quote_fresh": live_fresh, "live_quote_age_seconds": live_age,
                 "forming_candle": forming.model_dump(mode="json") if forming else None,
-                "entry_alignment": entry_alignment(market.bias, market.last_bar).model_dump(mode="json"),
+                "entry_alignment": entry_alignment(market.bias, market.last_bar, state.settings).model_dump(mode="json"),
+                "entry_research": market.entry_research.model_dump(mode="json") if market.entry_research else None,
                 "market_bar_age_seconds": bar_age, "market_bar_stale": bar_age is None or bar_age > 90,
             }
         markets = {symbol: market_snapshot(symbol, state if symbol == state.settings.symbol

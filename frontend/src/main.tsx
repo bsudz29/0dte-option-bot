@@ -5,6 +5,7 @@ import { Activity, ArrowDownLeft, ArrowUpRight, Check, CircleHelp, Clock3,
 import type { Report, Settings, Snapshot, Symbol } from './types';
 import './style.css';
 import { MarketChart } from './PriceChart';
+import { AlertPanel, useBrowserSound } from './Alerts';
 import './secondary.css';
 
 const dollars = (n: number | null | undefined) => n == null ? '—' : new Intl.NumberFormat('en-US', {
@@ -14,6 +15,7 @@ const clock = (v: string | null | undefined) => v ? new Date(v).toLocaleTimeStri
   timeZone: 'America/New_York', hour: 'numeric', minute: '2-digit', second: '2-digit',
 }) : '—';
 const conviction = ['No trade', 'Weak', 'Marginal', 'Probable', 'Confirmed'];
+const researchPrice = new Intl.NumberFormat('en-US', {style:'currency', currency:'USD', maximumFractionDigits:4});
 function requestId(): string {
   if (crypto.randomUUID) return crypto.randomUUID();
   // getRandomValues also works on a private HTTP tailnet address, unlike randomUUID.
@@ -82,15 +84,19 @@ function Overview({data}: {data: Snapshot}) {
   const b = data.bias, p = data.position;
   const a = data.entry_alignment;
   const filtered = data.settings.require_alignment;
-  const conflicted = filtered && a.status === 'conflict';
+  const gated = filtered || data.settings.require_session_pivots;
+  const conflicted = gated && a.status === 'conflict';
   const noFreshSignal = data.market_bar_stale;
-  const neutral = conflicted || noFreshSignal || (filtered && a.status !== 'aligned');
+  const neutral = conflicted || noFreshSignal || (gated && a.status !== 'aligned');
   const rawDirection = b.direction === 'flat' ? 'Flat' : b.direction === 'long' ? 'Long' : 'Short';
+  const pivots = data.settings.require_session_pivots ? b.session_structure_direction : b.structure_direction;
   const title = !b.ready ? 'Warming up' : noFreshSignal ? 'No fresh signal' : conflicted ? 'Mixed signals' :
-    filtered && a.status === 'warming_up' ? 'Checking alignment' : b.direction === 'flat' ? 'No direction' :
-    `${filtered ? 'Aligned ' : ''}${b.direction === 'long' ? 'Long' : 'Short'} bias`;
+    gated && a.status === 'warming_up' ? 'Checking alignment' : b.direction === 'flat' ? 'No direction' :
+    `${filtered ? 'Aligned ' : data.settings.require_session_pivots ? 'Pivot-aligned ' : ''}${b.direction === 'long' ? 'Long' : 'Short'} bias`;
   const rows = [
-    ['Confirmed pivots', b.structure_direction === 'long' ? 'Higher highs / lows' : b.structure_direction === 'short' ? 'Lower highs / lows' : 'Mixed'],
+    [data.settings.require_session_pivots ? 'Session pivot structure' : 'Confirmed pivots',
+      data.settings.require_session_pivots && !b.session_pivots_ready ? 'Waiting for confirmation' :
+      pivots === 'long' ? 'Higher highs / lows' : pivots === 'short' ? 'Lower highs / lows' : 'Mixed'],
     [`${data.settings.lookback}-bar slope`, b.regression_span == null ? '—' : b.regression_span > 0 ? 'Rising' : b.regression_span < 0 ? 'Falling' : 'Flat'],
     ['Momentum / volume', b.momentum_label],
     ['VWAP', b.vwap_label], ['EMA stack', b.ema_stack],
@@ -107,9 +113,9 @@ function Overview({data}: {data: Snapshot}) {
         <div className="conviction-meter" aria-hidden="true">{[1,2,3,4].map(n => <i key={n} className={b.ready && n <= b.conviction ? 'filled' : ''}/>)}</div>
       </div>
       <dl className="bias-rows">{rows.map(([label, value]) => <div key={label}><dt>{label}</dt><dd>{b.ready ? value : '—'}</dd></div>)}</dl>
-      <details className="alignment-details"><summary><span>Entry alignment</span><strong>{!filtered ? 'off' : a.status === 'aligned' ? 'passes' : a.status === 'conflict' ? 'blocked' : a.status === 'no_bias' ? 'no bias' : 'warming up'}</strong></summary>
-        {!filtered && <p>Using the original Pine entry rules. Alignment checks are shown for reference.</p>}
-        {Object.keys(a.checks).length > 0 && <dl>{Object.entries(a.checks).map(([key, passes]) => <div key={key}><dt>{{vwap:'VWAP position & slope',ema:'EMA stack',regression:'Regression direction',structure:'Unbroken pivot structure'}[key] || key}</dt><dd className={passes ? 'positive' : 'warning'}>{passes ? 'Pass' : 'Fail'}</dd></div>)}</dl>}
+      <details className="alignment-details"><summary><span>Entry alignment</span><strong>{!gated ? 'off' : a.status === 'aligned' ? 'passes' : a.status === 'conflict' ? 'blocked' : a.status === 'no_bias' ? 'no bias' : 'warming up'}</strong></summary>
+        {!gated && <p>Using the original Pine entry rules. Alignment checks are shown for reference.</p>}
+        {Object.keys(a.checks).length > 0 && <dl>{Object.entries(a.checks).map(([key, passes]) => <div key={key}><dt>{{vwap:'VWAP position & slope',ema:'EMA stack',regression:'Regression direction',structure:'Unbroken pivot structure',session_structure:'Current-session pivots'}[key] || key}</dt><dd className={passes ? 'positive' : 'warning'}>{passes ? 'Pass' : 'Fail'}</dd></div>)}</dl>}
         {a.reasons.length > 0 && <ul>{a.reasons.map(reason => <li key={reason}>{reason}</li>)}</ul>}
       </details>
       <div className="panel-note bias-time"><Clock3 size={14}/><span>{data.last_bar ? `Candle closed ${clock(new Date(new Date(data.last_bar.timestamp).getTime() + 60000).toISOString())} ET` : 'Awaiting first candle close'}</span></div>
@@ -124,6 +130,16 @@ function Overview({data}: {data: Snapshot}) {
       <p className="muted small">Entered {clock(p.entry_time)} ET · Max hold {p.settings.max_hold_minutes} min</p></div>
     : <div className="empty-position"><span className="empty-dash" aria-hidden="true">—</span><strong>No open position</strong>{data.order && <p>{data.order.side} order {data.order.status} · Awaiting broker confirmation</p>}</div>}
     <div className="signal-note"><span className="small muted">Latest decision</span><p>{data.skip_reason}</p></div>
+    {data.entry_research && <details className="entry-research"><summary>Last contract estimate</summary>
+      <p>Research only. These estimates do not change entries or contract selection.</p>
+      <p>{data.entry_research.contract_symbol} · {researchPrice.format(data.entry_research.strike)} {data.entry_research.kind} · {journalTime(data.entry_research.at)}</p>
+      {data.entry_research.status === 'estimated' && data.entry_research.delta != null && data.entry_research.iv != null ?
+        <p>Delta {data.entry_research.delta.toFixed(3)} · Implied volatility {(data.entry_research.iv * 100).toFixed(1)}%</p>
+        : <p>Estimate unavailable{data.entry_research.reason && ` · ${data.entry_research.reason}`}</p>}
+      <p>Underlying {researchPrice.format(data.entry_research.spot)} at {clock(data.entry_research.spot_at)} ET · Option midpoint {researchPrice.format(data.entry_research.mid)} at {clock(data.entry_research.quote_at)} ET</p>
+      <p>{data.entry_research.model === 'black_scholes_merton_european' ? 'European Black–Scholes–Merton' : data.entry_research.model} · Rate {data.entry_research.rate * 100}% · Dividend yield {data.entry_research.dividend_yield * 100}% · {data.entry_research.year_basis}</p>
+      {data.entry_research.maturity && <p>Model expiration {journalTime(data.entry_research.maturity)}</p>}
+    </details>}
   </section><section className="panel"><div className="panel-head"><h2>Execution limits</h2></div>
     <dl className="guardrails"><div><dt>Entry window</dt><dd>{data.settings.entry_start}–{data.settings.entry_end} ET</dd></div><div><dt>Begin closing</dt><dd>{data.settings.flatten_time} ET</dd></div>
     <div><dt>Initial stop / trail</dt><dd>{data.settings.initial_stop_pct}% / {data.settings.trailing_distance_pct}%</dd></div><div><dt>Trail activates at</dt><dd>+{data.settings.trailing_activation_pct}%</dd></div>
@@ -195,6 +211,7 @@ function Strategy({data, save, busy}: {data: Snapshot; save: (settings: Settings
         <input type="radio" name="entry_preset" value={p.id} checked={draft.entry_preset === p.id} onChange={() => field('entry_preset', p.id)}/>
         <strong>{p.title}</strong><span>{p.text}</span></label>)}</fieldset>
       <div className="alignment-setting"><label className="check-field"><input type="checkbox" aria-describedby="alignment-hint" checked={draft.require_alignment} onChange={e => field('require_alignment', e.target.checked)}/>Require aligned trend, VWAP, and EMAs</label><p id="alignment-hint">Calls require a rising trend, bullish VWAP and EMAs, and intact bullish pivots. Puts require the reverse.</p></div>
+      <div className="alignment-setting"><label className="check-field"><input type="checkbox" aria-describedby="session-pivot-hint" checked={draft.require_session_pivots} onChange={e => field('require_session_pivots', e.target.checked)}/>Require current-session pivots</label><p id="session-pivot-hint">Entries wait for two confirmed pivot highs and two confirmed lows whose full confirmation windows fall in this session. This filter can run independently of trend alignment.</p></div>
     </section><div className="settings-grid"><section className="panel"><div className="panel-head"><h2>Position & daily risk</h2></div><div className="fields">
       {number('max_premium', 'Maximum position premium', 1, 200, .01, '$')}{number('daily_loss_limit', 'Daily loss trigger', 1, 200, .01, '$')}
       {number('cooldown_minutes', 'Entry cooldown', 0, 60, 1, 'min')}
@@ -242,8 +259,9 @@ function Backtests({data, csrf, announce}: {data: Snapshot; csrf: string; announ
     })}</div>;
 }
 
-function ActivityLog({data}: {data: Snapshot}) {
-  return <div className="activity-page"><section className="panel activity-log"><div className="panel-head">
+function ActivityLog({data, stale, sound}: {data: Snapshot; stale: boolean; sound: ReturnType<typeof useBrowserSound>}) {
+  return <div className="activity-page"><AlertPanel health={data.alert_status} stale={stale} sound={sound}/>
+    <section className="panel activity-log"><div className="panel-head">
     <h2>Command acknowledgments</h2><span className="section-meta">Heartbeat {clock(data.heartbeat)} ET</span>
   </div>
     {data.commands.length ? <ol className="command-list">{data.commands.map(command =>
@@ -258,6 +276,8 @@ function ActivityLog({data}: {data: Snapshot}) {
 
 function App() {
   const [csrf, setCsrf] = useState<string | null>(null), [initializing, setInitializing] = useState(true);
+  const sound = useBrowserSound(csrf);
+  const {observe, resetStream} = sound;
   const [data, setData] = useState<Snapshot | null>(null), [tab, setTab] = useState('Overview');
   const [selectedSymbol, setSelectedSymbol] = useState<Symbol>('SPY');
   const [connected, setConnected] = useState(false), [message, setMessage] = useState(''), [busy, setBusy] = useState(false);
@@ -267,14 +287,18 @@ function App() {
   useEffect(() => {const timer = setInterval(() => setTick(Date.now()), 2000); return () => clearInterval(timer);}, []);
   useEffect(() => {
     if (!csrf) return;
-    let canceled = false;
-    request('/api/status').then(r => {if (!canceled) setData(r);}).catch(e => announce(e.message));
+    let canceled = false, streamed = false;
+    request('/api/status').then(r => {if (!canceled && !streamed) setData(r);}).catch(e => announce(e.message));
     const events = new EventSource('/api/events');
-    events.onmessage = event => {try {setData(JSON.parse(event.data)); setConnected(true);} catch {setConnected(false);}};
-    events.onerror = () => setConnected(false);
+    events.onmessage = event => {
+      if (canceled) return;
+      try { const snapshot = JSON.parse(event.data); streamed = true; setData(snapshot); setConnected(true); observe(snapshot); }
+      catch { resetStream(); setConnected(false); }
+    };
+    events.onerror = () => { resetStream(); setConnected(false); };
     events.addEventListener('expired', () => {setCsrf(null); setData(null); events.close();});
-    return () => {canceled = true; events.close();};
-  }, [csrf, announce]);
+    return () => {canceled = true; resetStream(); events.close();};
+  }, [csrf, announce, observe, resetStream]);
   useEffect(() => {
     if (!pendingId || !data) return;
     const command = data.commands.find(c => c.id === pendingId);
@@ -314,6 +338,7 @@ function App() {
     {!data ? <section className="panel empty-state"><RefreshCw size={24}/><p>Loading engine state…</p></section> : <>
       <div className={`status-strip ${data.error || stale || !data.connected ? 'attention' : ''}`}><div><span className={`status-dot ${data.paused || stale || !data.connected ? 'idle' : ''}`}/><strong>{stale ? 'Engine offline' : data.paused ? 'Bot paused' : !data.connected ? 'Waiting for data' : 'Bot running'}</strong><span className="status-description">{data.error || (stale ? 'Check the engine service. Broker exposure may still exist.' : data.paused ? data.pause_reason : !data.connected ? 'Entries blocked while market data reconnects.' : 'Entries enabled. Monitoring exits.')}</span></div><span className="small mono">{data.settings.enabled_symbols.join(' / ')} · 0DTE</span></div>
       {data.feed_quality !== 'real' && <div className="feed-notice"><CircleHelp size={15}/><span>{data.feed_quality === 'unconfigured' ? 'Market data is not configured.' : 'Development feed · Indicative or limited coverage. Paper results cannot validate scalping performance.'}</span></div>}
+      {tab === 'Overview' && !stale && connected && data.alert_status?.status === 'degraded' && <div className="feed-notice"><span>Webhook delivery is degraded.</span><button className="text-button" onClick={() => setTab('Activity')}>View delivery status</button></div>}
       {tab === 'Overview' ? (() => {
         const symbol = data.settings.enabled_symbols.includes(selectedSymbol) ? selectedSymbol : data.settings.symbol;
         const market = data.markets[symbol];
@@ -328,7 +353,7 @@ function App() {
         </>;
       })() : tab === 'Strategy' ? <Strategy data={data} busy={busy || pendingId != null} save={async settings => {
         setBusy(true); const id = requestId(); try {await request('/api/settings', {method: 'PUT', body: JSON.stringify({id, expected_version: data.settings_revision, settings})}, csrf); setPendingId(id); announce('Settings queued — waiting for engine validation.');} catch(e) {announce((e as Error).message); throw e;} finally {setBusy(false);}
-      }}/> : tab === 'Backtests' ? <Backtests data={data} csrf={csrf} announce={announce}/> : <ActivityLog data={data}/>}
+      }}/> : tab === 'Backtests' ? <Backtests data={data} csrf={csrf} announce={announce}/> : <ActivityLog data={data} stale={stale || !connected || data.engine_stale} sound={sound}/>}
     </>}
     </main></div>;
 }

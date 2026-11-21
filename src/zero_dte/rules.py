@@ -52,37 +52,50 @@ def session_times(at: datetime, config: Settings) -> tuple[datetime, datetime, d
     )
 
 
-def entry_alignment(bias: Bias, bar: Bar | None) -> EntryAlignment:
+def entry_alignment(bias: Bias, bar: Bar | None, settings: Settings | None = None) -> EntryAlignment:
     """Independent execution filter; never rewrites the original Pine conviction score."""
-    if bias.session_vwap_samples < 11:
-        return EntryAlignment(checks={"vwap": False}, reasons=[
-            "Warming up session VWAP (insufficient same-session samples for slope)",
-        ])
-    if not bias.ready or bar is None or any(value is None for value in (
-        bias.vwap, bias.vwap_slope, bias.ema9, bias.ema20, bias.ema50, bias.regression_span,
-    )):
+    session_pivots = settings is not None and settings.require_session_pivots
+    # When both filters are off the dashboard still displays full alignment for reference.
+    full_alignment = settings is None or settings.require_alignment or not session_pivots
+    pending = {}
+    if full_alignment and bias.session_vwap_samples < 11:
+        pending["vwap"] = "Warming up session VWAP (insufficient same-session samples for slope)"
+    if session_pivots and not bias.session_pivots_ready:
+        pending["session_structure"] = (
+            "Waiting for two confirmed pivot highs and two confirmed pivot lows in this session"
+        )
+    if pending:
+        return EntryAlignment(checks=dict.fromkeys(pending, False), reasons=list(pending.values()))
+    trend_values = (bias.vwap, bias.vwap_slope, bias.ema9, bias.ema20, bias.ema50, bias.regression_span)
+    if not bias.ready or bar is None or (full_alignment and None in trend_values):
         return EntryAlignment(reasons=["Waiting for complete trend, VWAP, and EMA calculations"])
     if bias.direction == "flat":
         return EntryAlignment(status="no_bias", reasons=["Original indicator has no directional bias"])
     long = bias.direction == "long"
-    vwap_ok = (bar.close > bias.vwap and bias.vwap_slope > 0) if long else (
-        bar.close < bias.vwap and bias.vwap_slope < 0
-    )
-    ema_ok = bias.ema9 > bias.ema20 > bias.ema50 if long else (
-        bias.ema9 < bias.ema20 < bias.ema50
-    )
-    slope_ok = bias.regression_span > 0 if long else bias.regression_span < 0
-    structure_ok = bias.structure_direction == bias.direction and (
-        (bias.last_pivot_low is not None and bar.close > bias.last_pivot_low) if long else (
-            bias.last_pivot_high is not None and bar.close < bias.last_pivot_high
+    checks = {}
+    if full_alignment:
+        checks["vwap"] = (bar.close > bias.vwap and bias.vwap_slope > 0) if long else (
+            bar.close < bias.vwap and bias.vwap_slope < 0
         )
-    )
-    checks = {"vwap": vwap_ok, "ema": ema_ok, "regression": slope_ok, "structure": structure_ok}
+        checks["ema"] = (bias.ema9 > bias.ema20 > bias.ema50) if long else (
+            bias.ema9 < bias.ema20 < bias.ema50)
+        checks["regression"] = bias.regression_span > 0 if long else bias.regression_span < 0
+    if session_pivots:
+        structure_key = "session_structure"
+        structure = bias.session_structure_direction
+        pivot = bias.session_last_pivot_low if long else bias.session_last_pivot_high
+    else:
+        structure_key = "structure"
+        structure = bias.structure_direction
+        pivot = bias.last_pivot_low if long else bias.last_pivot_high
+    checks[structure_key] = structure == bias.direction and pivot is not None and (
+        bar.close > pivot if long else bar.close < pivot)
     messages = {
         "vwap": f"Price and VWAP slope are not aligned {bias.direction}",
         "ema": "EMA stack is not bullish" if long else "EMA stack is not bearish",
         "regression": "Regression slope is not rising" if long else "Regression slope is not falling",
         "structure": "Confirmed pivot structure is absent, opposing, or broken by price",
+        "session_structure": "Current-session pivot structure is mixed, opposing, or broken by price",
     }
     reasons = [messages[name] for name, passed in checks.items() if not passed]
     return EntryAlignment(status="conflict" if reasons else "aligned",
@@ -94,8 +107,9 @@ def qualifying(config: Settings, bias: Bias, bar: Bar, previous: Bar | None) -> 
     minimum = 3 if config.entry_preset == "probable_breakout" else 4
     if not bias.ready or bias.direction == "flat" or bias.conviction < minimum:
         return False
-    if config.require_alignment and entry_alignment(bias, bar).status != "aligned":
-        return False
+    if config.require_alignment or config.require_session_pivots:
+        if entry_alignment(bias, bar, config).status != "aligned":
+            return False
     if config.entry_preset == "confirmed_transition":
         return True
     return previous is not None and (

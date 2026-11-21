@@ -191,3 +191,24 @@ def test_readiness_has_a_fifty_bar_floor(lookback, minimum):
     for i, bar in enumerate(series(minimum), start=1):
         bias = indicator.update(bar)
         assert bias.ready is (i >= minimum)
+
+
+@pytest.mark.parametrize("session_filter", [False, True])
+def test_pine_reference_survives_session_pivot_reset(session_filter):
+    indicator = BiasIndicator(Settings(require_session_pivots=session_filter))
+    history = list(series(180))
+    for bar in history:
+        result = indicator.update(bar)
+    # Reference values from the rolling Pine port before the session filter was added.
+    assert (result.direction, result.conviction, result.structure_direction) == ("long", 3, "long")
+    today = [b.model_copy(update={"timestamp": b.timestamp + timedelta(days=1)}) for b in history[:20]]
+    first = indicator.update(today[0])
+    assert not first.session_pivots_ready
+    assert (first.direction, first.conviction, first.structure_direction) == ("long", 1, "long")
+    assert (first.vwap_slope, first.last_pivot_low, first.last_pivot_high) == pytest.approx(
+        (-1.4051555615428697, 712.2766956904169, 712.614729091139), abs=1e-9, rel=0)
+    for bar in today[1:]:
+        result = indicator.update(bar)
+    assert (result.direction, result.conviction, result.structure_direction) == ("short", 3, "short")
+    assert (result.strength_ratio, result.regression_span, result.vwap, result.ema50) == pytest.approx(
+        (8.838281833897145, -1.4032216664883586, 710.1719801014714, 711.1278682958102), abs=1e-9, rel=0)

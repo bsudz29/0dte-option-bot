@@ -5,6 +5,7 @@ export type Settings = {
   entry_preset: 'confirmed_breakout' | 'confirmed_transition' | 'probable_breakout';
   extended_hours: boolean;
   require_alignment: boolean;
+  require_session_pivots: boolean;
   lookback: number;
   momentum_bars: number;
   max_premium: number;
@@ -41,6 +42,22 @@ export type Bias = {
   ema50: number | null; vwap: number | null;
   regression_span: number | null; structure_direction: 'long' | 'short' | 'flat';
   last_pivot_high: number | null; last_pivot_low: number | null;
+  session_structure_direction: 'long' | 'short' | 'flat'; session_pivots_ready: boolean;
+};
+export type AlertStatus = {
+  status: 'disabled' | 'untested' | 'healthy' | 'degraded'; provider: string | null;
+  started_at: string | null; last_success_at: string | null; last_failure_at: string | null;
+  last_failure_reason: string | null; delivered: number; failed: number; dropped: number;
+  queued: number; in_flight: boolean;
+};
+export type NotificationEvent = {
+  id: string; kind: 'entry_fill' | 'exit_fill' | 'daily_halt'; timestamp: string; message: string;
+};
+export type EntryResearch = {
+  at: string; spot_at: string; quote_at: string; contract_symbol: string; kind: 'call' | 'put'; strike: number;
+  status: 'estimated' | 'unavailable';
+  reason: string | null; model: string; maturity: string | null; spot: number; mid: number;
+  delta: number | null; iv: number | null; rate: number; dividend_yield: number; year_basis: string;
 };
 export type EntryAlignment = {status: 'aligned' | 'conflict' | 'warming_up' | 'no_bias';
   direction: 'long' | 'short' | 'flat'; checks: Record<string, boolean>; reasons: string[]};
@@ -59,6 +76,8 @@ export type Job = {id: string; dataset: string; status: string; result: Report |
   created_at: string};
 export type Snapshot = {
   markets: Record<Symbol, MarketSnapshot>;
+  server_time: string; alert_status: AlertStatus; notification_events: NotificationEvent[];
+  entry_research: EntryResearch | null;
   mode: 'PAPER'; paused: boolean; pause_reason: string; halted_date: string | null;
   equity: number; realized: number; day_pnl: number; unrealized: number; entries_today: number;
   settings: Settings; pending_settings: Settings | null; config_version: number;
@@ -81,6 +100,6 @@ export type Snapshot = {
 export type MarketSnapshot = Pick<Snapshot,
   'last_bar' | 'bars' | 'indicator_points' | 'bias' | 'live_quote' | 'forming_candle' | 'live_quote_error' |
   'live_quote_fresh' | 'live_quote_age_seconds' | 'entry_alignment' |
-  'market_bar_age_seconds' | 'market_bar_stale' | 'skip_reason'> & {
+  'market_bar_age_seconds' | 'market_bar_stale' | 'skip_reason' | 'entry_research'> & {
     symbol: Symbol; market_connected: boolean; market_error: string | null;
   };

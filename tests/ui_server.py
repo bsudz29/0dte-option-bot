@@ -2,6 +2,7 @@
 import asyncio
 import math
 import tempfile
+import uuid
 from contextlib import asynccontextmanager
 from datetime import timedelta
 from pathlib import Path
@@ -9,7 +10,18 @@ from pathlib import Path
 from zero_dte.api import create_app
 from zero_dte.broker import ReplayBroker
 from zero_dte.engine import Engine
-from zero_dte.models import Bar, Bias, ChartIndicatorPoint, Contract, Position, SpotQuote, now_utc
+from zero_dte.models import (
+    AlertStatus,
+    Bar,
+    Bias,
+    ChartIndicatorPoint,
+    Contract,
+    EntryResearch,
+    NotificationEvent,
+    Position,
+    SpotQuote,
+    now_utc,
+)
 from zero_dte.rules import ET
 
 root = Path(tempfile.mkdtemp(prefix="zero-dte-ui-"))
@@ -17,6 +29,7 @@ app = create_app(root, password="browser-test-password", frontend=Path("frontend
 broker = ReplayBroker()
 engine = Engine(app.state.store, broker)
 live_price: float | None = None
+stale_heartbeat = False
 s = engine.state
 s.provider, s.feed_quality = "Browser test fixture", "synthetic"
 s.connected, s.reconciled = True, True
@@ -60,7 +73,7 @@ async def lifespan(_):
                 at = now_utc()
                 engine.observe_spot(SpotQuote(price=live_price, timestamp=at,
                                              source="Browser fixture", quality="synthetic"), at)
-            s.heartbeat = now_utc()
+            s.heartbeat = now_utc() - timedelta(seconds=20 if stale_heartbeat else 0)
             engine.persist()
             await asyncio.sleep(.1)
     task = asyncio.create_task(tick())
@@ -70,6 +83,38 @@ async def lifespan(_):
 
 
 app.router.lifespan_context = lifespan
+
+
+@app.post("/__test/delivery")
+async def delivery(body: dict):
+    global stale_heartbeat
+    stale_heartbeat = body.get("stale", False)
+    at = now_utc()
+    s.alert_status = AlertStatus(status="degraded", provider="telegram", failed=1, delivered=3,
+        dropped=2, queued=1, in_flight=True, started_at=at-timedelta(minutes=4),
+        last_success_at=at-timedelta(minutes=2), last_failure_at=at,
+        last_failure_reason="Delivery failed") if body["state"] == "degraded" else AlertStatus()
+    engine.persist()
+    return {"ok": True}
+
+
+@app.post("/__test/notification")
+async def notification(body: dict):
+    event = NotificationEvent(id=str(uuid.uuid4()), timestamp=now_utc(), kind=body["kind"],
+                              message="Browser test fixture")
+    s.notification_events = (s.notification_events + [event])[-100:]
+    engine.persist()
+    return {"id": event.id}
+
+
+@app.post("/__test/research")
+async def research(body: dict):
+    at = now_utc()
+    s.entry_research = EntryResearch(at=at, spot_at=at-timedelta(seconds=2), quote_at=at,
+        contract_symbol="SPY261120C00715000", kind="call", strike=715, spot=715.1234, mid=.495,
+        maturity=at+timedelta(minutes=180), status="estimated", delta=.502, iv=.204) if body["enabled"] else None
+    engine.persist()
+    return {"ok": True}
 
 
 @app.post("/__test/position")

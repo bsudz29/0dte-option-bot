@@ -40,6 +40,7 @@ class Settings(Model):
     )
     extended_hours: bool = True
     require_alignment: bool = True
+    require_session_pivots: bool = False
     lookback: int = Field(90, ge=20, le=200)
     momentum_bars: int = Field(4, ge=2, le=10)
     max_premium: float = Field(60, gt=0, le=200)
@@ -209,6 +210,10 @@ class Bias(Model):
     structure_direction: Literal["long", "short", "flat"] = "flat"
     last_pivot_high: float | None = None
     last_pivot_low: float | None = None
+    session_pivots_ready: bool = False
+    session_structure_direction: Literal["long", "short", "flat"] = "flat"
+    session_last_pivot_high: float | None = None
+    session_last_pivot_low: float | None = None
     ema_stack: str = "Mixed"
     vwap_label: str = "Warming up"
     momentum_label: str = "Weak / Mixed"
@@ -235,6 +240,48 @@ class ChartIndicatorPoint(Model):
                    ema20=bias.ema20, ema50=bias.ema50)
 
 
+class AlertStatus(Model):
+    status: Literal["disabled", "untested", "healthy", "degraded"] = "disabled"
+    provider: Literal["discord", "telegram", "ntfy", "generic"] | None = None
+    started_at: datetime | None = None
+    last_success_at: datetime | None = None
+    last_failure_at: datetime | None = None
+    last_failure_reason: Literal["Invalid configuration", "HTTP transport unavailable", "Delivery failed",
+                                 "Queue full", "Shutdown deadline", "Worker stopped", "Status unavailable"] | None = None
+    delivered: int = Field(0, ge=0)
+    failed: int = Field(0, ge=0)
+    dropped: int = Field(0, ge=0)
+    queued: int = Field(0, ge=0)
+    in_flight: bool = False
+
+
+class NotificationEvent(Model):
+    id: str
+    kind: Literal["entry_fill", "exit_fill", "daily_halt"]
+    timestamp: datetime
+    message: str
+
+
+class EntryResearch(Model):
+    at: datetime
+    contract_symbol: str
+    strike: float
+    kind: Literal["call", "put"]
+    spot: float
+    spot_at: datetime
+    quote_at: datetime
+    mid: float
+    maturity: datetime | None = None
+    status: Literal["estimated", "unavailable"]
+    delta: float | None = None
+    iv: float | None = None
+    reason: str | None = None
+    model: str = "black_scholes_merton_european"
+    rate: float = 0
+    dividend_yield: float = 0
+    year_basis: str = "ACT/365F"
+
+
 class Order(Model):
     client_id: str
     symbol: str
@@ -249,6 +296,7 @@ class Order(Model):
     reason: str = ""
     signal_id: str | None = None
     entry_spot: float | None = Field(None, gt=0)
+    entry_research: EntryResearch | None = None
 
     @property
     def terminal(self) -> bool:
@@ -259,6 +307,7 @@ class Position(Model):
     contract: Contract
     entry_price: float
     entry_spot: float | None = Field(None, gt=0)
+    entry_research: EntryResearch | None = None
     entry_time: datetime
     entry_fee: float
     settings: Settings
@@ -279,6 +328,7 @@ class EntrySignal(Model):
 
 
 class MarketState(Model):
+    entry_research: EntryResearch | None = None
     entry_signal: EntrySignal | None = None
     last_bar: Bar | None = None
     bias: Bias = Field(default_factory=Bias)
@@ -297,6 +347,8 @@ class MarketState(Model):
 
 
 class EngineState(MarketState):
+    alert_status: AlertStatus = Field(default_factory=AlertStatus)
+    notification_events: list[NotificationEvent] = Field(default_factory=list, max_length=100)
     mode: Literal["PAPER"] = "PAPER"
     paused: bool = True
     pause_reason: str = "Start paused; configure credentials and resume when ready"

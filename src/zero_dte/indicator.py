@@ -9,11 +9,21 @@ from __future__ import annotations
 import math
 from collections import deque
 from datetime import timedelta
+from typing import Literal
 from zoneinfo import ZoneInfo
 
 from .models import Bar, Bias, Settings
 
 ET = ZoneInfo("America/New_York")
+
+
+def _structure_direction(highs: list[float], lows: list[float]) -> Literal["long", "short", "flat"]:
+    if len(highs) == len(lows) == 2:
+        if highs[1] > highs[0] and lows[1] > lows[0]:
+            return "long"
+        if highs[1] < highs[0] and lows[1] < lows[0]:
+            return "short"
+    return "flat"
 
 
 class BiasIndicator:
@@ -29,6 +39,9 @@ class BiasIndicator:
         self.session: str | None = None
         self.highs: list[float] = []
         self.lows: list[float] = []
+        self.session_highs: list[float] = []
+        self.session_lows: list[float] = []
+        self.session_pivot_window_size = 0
         self.seen = 0
         self.session_vwap_samples = 0
 
@@ -39,6 +52,8 @@ class BiasIndicator:
             "atr": self.atr, "pv": self.pv, "vol": self.vol, "session": self.session,
             "highs": self.highs, "lows": self.lows, "seen": self.seen,
             "session_vwap_samples": self.session_vwap_samples,
+            "session_highs": self.session_highs, "session_lows": self.session_lows,
+            "session_pivot_window_size": self.session_pivot_window_size,
         }
 
     @classmethod
@@ -50,6 +65,10 @@ class BiasIndicator:
         for key in ("tr_seed", "atr", "pv", "vol", "session", "highs", "lows", "seen", "session_vwap_samples"):
             if key in data:
                 setattr(result, key, data[key])
+        if {"session_highs", "session_lows", "session_pivot_window_size"} <= data.keys():
+            result.session_highs = list(data["session_highs"])
+            result.session_lows = list(data["session_lows"])
+            result.session_pivot_window_size = data["session_pivot_window_size"]
         return result
 
     def update(self, bar: Bar) -> Bias:
@@ -79,6 +98,9 @@ class BiasIndicator:
         if session != self.session:
             self.session, self.pv, self.vol = session, 0, 0
             self.session_vwap_samples = 0
+            self.session_highs, self.session_lows = [], []
+            self.session_pivot_window_size = 0
+        self.session_pivot_window_size = min(11, self.session_pivot_window_size + 1)
         self.pv += (bar.high + bar.low + bar.close) / 3 * bar.volume
         self.vol += bar.volume
         vwap = self.pv / self.vol if self.vol else None
@@ -96,10 +118,14 @@ class BiasIndicator:
                 center.high > b.high for b in window[6:]
             ):
                 self.highs = (self.highs + [center.high])[-2:]
+                if self.session_pivot_window_size == 11:
+                    self.session_highs = (self.session_highs + [center.high])[-2:]
             if all(center.low <= b.low for b in window[:5]) and all(
                 center.low < b.low for b in window[6:]
             ):
                 self.lows = (self.lows + [center.low])[-2:]
+                if self.session_pivot_window_size == 11:
+                    self.session_lows = (self.session_lows + [center.low])[-2:]
         return self.current_bias()
 
     def current_bias(self) -> Bias:
@@ -115,10 +141,8 @@ class BiasIndicator:
                 slope = vwap - self.vwaps[-11]
             elif len(self.vwaps) >= 6:
                 slope = vwap - self.vwaps[-6]
-        long = short = False
-        if len(self.highs) == len(self.lows) == 2:
-            long = self.highs[1] > self.highs[0] and self.lows[1] > self.lows[0]
-            short = self.highs[1] < self.highs[0] and self.lows[1] < self.lows[0]
+        structure = _structure_direction(self.highs, self.lows)
+        long, short = structure == "long", structure == "short"
 
         n = self.settings.lookback
         ratio = 0.0
@@ -175,9 +199,13 @@ class BiasIndicator:
             trend_level=trend, momentum_long=bull, momentum_short=bear,
             vwap=vwap, vwap_slope=slope, ema9=e9, ema20=e20, ema50=e50,
             strength_ratio=ratio, regression_span=span,
-            structure_direction="long" if long else "short" if short else "flat",
+            structure_direction=structure,
             last_pivot_high=self.highs[-1] if self.highs else None,
             last_pivot_low=self.lows[-1] if self.lows else None,
+            session_pivots_ready=len(self.session_highs) == len(self.session_lows) == 2,
+            session_structure_direction=_structure_direction(self.session_highs, self.session_lows),
+            session_last_pivot_high=self.session_highs[-1] if self.session_highs else None,
+            session_last_pivot_low=self.session_lows[-1] if self.session_lows else None,
             ema_stack="Bull 9>20>50" if ema_vote == 1 else (
                 "Bear 9<20<50" if ema_vote == -1 else "Mixed"
             ), vwap_label=label,

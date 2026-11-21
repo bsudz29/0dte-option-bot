@@ -92,6 +92,22 @@ Other hosts receive the generic JSON format unless a provider is specified. Recr
 the engine container when applying environment changes. Its graceful shutdown can
 begin closing an open position, so schedule the restart when flat.
 
+Activity → Webhook delivery shows Disabled, Awaiting first delivery, Healthy, or
+Degraded, together with the last successful delivery and last failure. Healthy means
+the latest completed delivery succeeded; it does not represent a permanent network
+connection. A stale engine or disconnected dashboard shows Unknown. Counts for
+delivered, failed, dropped, queued, and in-flight messages describe the current engine
+process and reset on restart. A successful delivery clears degraded status while
+retaining the previous failure timestamp for review. Invalid configuration is degraded,
+not disabled. URL credentials and provider response bodies never enter this snapshot.
+
+Activity → Browser sounds offers an explicit Enable sound button, volume control,
+and local Test sound. Each page load needs a user gesture to arm audio. Stored volume
+and preference do not automatically play audio. Only new entry-fill, exit-fill, and
+daily-halt events chime; initial snapshots, reloads, stale heartbeats, duplicate IDs,
+and reconnect backlogs stay silent. The bounded event history is committed with the
+fill or halt state. Browser audio and webhook telemetry cannot block financial saves.
+
 A background worker delivers up to 64 waiting messages in order. Each attempt has
 a three-second deadline. Network failures, server errors, and short rate limits can
 trigger up to two retries. A timed-out request may already have reached the recipient.
@@ -146,6 +162,16 @@ same-session samples. Older snapshots without this metadata start at zero and wa
 the guard conservatively as new samples arrive. The 50-bar minimum readiness policy
 also applies when a smaller trend lookback is selected. Existing position exits
 continue to use their recorded settings.
+
+The optional `require_session_pivots` entry filter defaults to off. When enabled,
+a long setup needs two rising pivot highs and two rising pivot lows from the
+current session, with price above the latest pivot low. A short setup needs
+two falling highs and lows, with price below the latest pivot high. All five
+bars on each side of a pivot must belong to the same session. A missing minute
+does not count as a bar. Each market tracks its own confirmations, starting at
+04:00 ET with extended hours or 09:30 ET with regular hours. Snapshots created
+before this feature start with an empty session pivot history. The filter works
+independently of the VWAP, EMA, and regression alignment setting.
 
 Recording retention is checked once per 900 seconds of monotonic elapsed time.
 

@@ -13,14 +13,18 @@ import httpx
 
 from .alerts import WebhookAlerts
 from .broker import Broker
+from .greeks import estimate_greeks
 from .indicator import BiasIndicator
 from .models import (
+    AlertStatus,
     Bar,
     ChartIndicatorPoint,
     Contract,
+    EntryResearch,
     EntrySignal,
     FormingCandle,
     MarketState,
+    NotificationEvent,
     Order,
     Position,
     Quote,
@@ -39,6 +43,7 @@ from .rules import (
     entry_block,
     exit_reason,
     qualifying,
+    session_close,
 )
 from .storage import Store
 
@@ -59,6 +64,7 @@ class EntryCandidate:
     setup: EntrySetup
     contract: Contract
     quote: Quote
+    research: EntryResearch | None = None
 
     @property
     def rank(self):
@@ -130,7 +136,10 @@ class Engine:
                  alerts: WebhookAlerts | None = None):
         self.store, self.broker = store, broker
         self.alerts = alerts
+        self._pending_trade: dict | None = None
         self.state, raw = store.load()
+        self.state.alert_status = AlertStatus()
+        self.refresh_alert_status()
         self.indicators = {
             self.state.settings.symbol: BiasIndicator.restore(self.state.settings, raw),
             **{symbol: BiasIndicator.restore(self.state.settings, data)
@@ -181,10 +190,25 @@ class Engine:
         return self.state.markets[symbol]
 
     def persist(self, *, trade=None):
+        self.refresh_alert_status()
+        if trade is not None:
+            if self._pending_trade is not None and self._pending_trade["id"] != trade["id"]:
+                raise RuntimeError("A prior fill must be saved before another trade")
+            self._pending_trade = trade
         raw = self.indicator.dump()
         raw["markets"] = {symbol: indicator.dump() for symbol, indicator in self.indicators.items()
                           if symbol != self.state.settings.symbol}
-        self.store.save(self.state, raw, trade=trade)
+        self.store.save(self.state, raw, trade=self._pending_trade)
+        self._pending_trade = None
+
+    def refresh_alert_status(self):
+        if isinstance(self.alerts, WebhookAlerts):
+            try:
+                self.state.alert_status = self.alerts.snapshot()
+            except Exception:
+                self.state.alert_status = AlertStatus(status="degraded",
+                    last_failure_reason="Status unavailable", last_failure_at=now_utc())
+                log.warning("Could not sample webhook status")
 
     def notify(self, message: str):
         if self.alerts is not None:
@@ -192,6 +216,14 @@ class Engine:
                 self.alerts.enqueue(message)
             except Exception:
                 log.warning("Could not enqueue webhook alert")
+
+    def record_notification(self, identifier: str, kind: str, at: datetime, message: str) -> bool:
+        if any(event.id == identifier for event in self.state.notification_events):
+            return False
+        self.state.notification_events = (self.state.notification_events + [NotificationEvent(
+            id=identifier, kind=kind, timestamp=at, message=message,
+        )])[-100:]
+        return True
 
     def observe_spot(self, quote: SpotQuote, at: datetime):
         """Display-only sampled candle. Never advance indicators or evaluate an entry here."""
@@ -245,6 +277,7 @@ class Engine:
             if observed:
                 observed.reason, observed.signal_id = s.order.reason, s.order.signal_id
                 observed.entry_spot = s.order.entry_spot
+                observed.entry_research = s.order.entry_research
                 s.order = observed
                 self.apply_order(observed)
             elif s.order.status == "intent":
@@ -285,6 +318,7 @@ class Engine:
                         entry_time=order.updated_at, entry_fee=s.settings.estimated_fee_per_side,
                         settings=s.settings.model_copy(deep=True), config_version=s.config_version,
                         entry_spot=order.entry_spot,
+                        entry_research=order.entry_research,
                     )
                     s.realized = money(s.realized - s.position.entry_fee)
                     s.entries_today += 1
@@ -294,9 +328,12 @@ class Engine:
                     new_fill = False
                 s.order = None
                 s.order_contract = None
+                message = f"PAPER entry filled: {order.symbol}, 1 contract at ${order.filled_price:.2f}."
+                if new_fill:
+                    self.record_notification(f"{order.client_id}:entry_fill", "entry_fill", order.updated_at, message)
                 self.persist()
                 if new_fill:
-                    self.notify(f"PAPER entry filled: {order.symbol}, 1 contract at ${order.filled_price:.2f}.")
+                    self.notify(message)
             elif s.position:
                 p = s.position
                 fee = p.settings.estimated_fee_per_side
@@ -309,11 +346,14 @@ class Engine:
                     "pnl": pnl, "fees": money(p.entry_fee + fee), "reason": order.reason,
                     "config_version": p.config_version, "settings": p.settings.model_dump(),
                     "provider": s.provider, "feed_quality": s.feed_quality,
+                    "entry_research": p.entry_research.model_dump(mode="json") if p.entry_research else None,
                 }
                 s.position, s.order, s.order_contract = None, None, None
+                message = (f"PAPER exit filled: {order.symbol} at ${order.filled_price:.2f}; "
+                           f"net P&L ${pnl:+.2f}. {order.reason}.")
+                self.record_notification(f"{order.client_id}:exit_fill", "exit_fill", order.updated_at, message)
                 self.persist(trade=trade)
-                self.notify(f"PAPER exit filled: {order.symbol} at ${order.filled_price:.2f}; "
-                            f"net P&L ${pnl:+.2f}. {order.reason}.")
+                self.notify(message)
             return
         if order.terminal:
             self.store.event("order_terminal", order.model_dump(mode="json"))
@@ -344,6 +384,7 @@ class Engine:
             result = await self.broker.submit(order)
             result.reason, result.signal_id = order.reason, order.signal_id
             result.entry_spot = order.entry_spot
+            result.entry_research = order.entry_research
             s.order = result
             self.apply_order(result)
         except httpx.HTTPStatusError as error:
@@ -355,6 +396,7 @@ class Engine:
             if found:
                 found.reason, found.signal_id = order.reason, order.signal_id
                 found.entry_spot = order.entry_spot
+                found.entry_research = order.entry_research
                 s.order = found
                 self.apply_order(found)
             elif (400 <= error.response.status_code < 500
@@ -372,7 +414,8 @@ class Engine:
             self.persist()
 
     async def place(self, contract: Contract, side: str, price: float, at: datetime, reason: str,
-                    *, signal_id: str | None = None, entry_spot: float | None = None):
+                    *, signal_id: str | None = None, entry_spot: float | None = None,
+                    entry_research: EntryResearch | None = None):
         s = self.state
         if s.order:
             raise RuntimeError("Cannot place another order while an order is unresolved")
@@ -383,7 +426,7 @@ class Engine:
             signal.attempts += 1
             signal.retry_pending = False
         s.order = Order(
-            signal_id=signal_id, entry_spot=entry_spot,
+            signal_id=signal_id, entry_spot=entry_spot, entry_research=entry_research,
             client_id=f"zdt-{uuid.uuid4().hex[:28]}", symbol=contract.symbol, side=side,
             limit_price=tick_price(price, contract.tick, buy=side == "buy"),
             created_at=at, updated_at=at, reason=reason,
@@ -404,6 +447,7 @@ class Engine:
             return
         order.reason, order.signal_id = s.order.reason, s.order.signal_id
         order.entry_spot = s.order.entry_spot
+        order.entry_research = s.order.entry_research
         s.order = order
         self.apply_order(order)
         if not s.order:
@@ -439,6 +483,7 @@ class Engine:
                 self.indicators[symbol] = BiasIndicator(new)
                 market.last_bar, market.bars, market.indicator_points = None, [], []
                 market.bias.ready = False
+                market.entry_research = None
                 market.forming_candle, market.live_quote = None, None
             else:
                 self.indicator_for(symbol).settings = new
@@ -510,7 +555,7 @@ class Engine:
         market.indicator_points = (market.indicator_points + [
             ChartIndicatorPoint.from_bias(bar, market.bias)
         ])[-360:]
-        alignment = entry_alignment(market.bias, bar)
+        alignment = entry_alignment(market.bias, bar, s.settings)
         signal = qualifying(s.settings, market.bias, bar, previous)
         was_qualifying = market.previous_qualifying and market.previous_direction == market.bias.direction
         if local.date().isoformat() == s.session_date:
@@ -538,7 +583,7 @@ class Engine:
         if blocked:
             market.skip_reason = blocked
             return
-        if s.settings.require_alignment and alignment.status != "aligned":
+        if (s.settings.require_alignment or s.settings.require_session_pivots) and alignment.status != "aligned":
             market.skip_reason = "Alignment filter: " + "; ".join(alignment.reasons)
             return
         entry_signal = market.entry_signal
@@ -598,7 +643,40 @@ class Engine:
         if quote.quality != "real" and not self.allow_indicative:
             market.skip_reason = "Option quote is not real market data"
             return
-        return EntryCandidate(setup, contract, quote)
+        # Diagnostics use explicit sampled inputs and never affect candidate eligibility.
+        try:
+            research = self.record_research(setup, contract, quote, at)
+        except Exception:
+            research = None
+            market.entry_research = None
+            log.warning("Option research unavailable")
+        return EntryCandidate(setup, contract, quote, research)
+
+    def record_research(self, setup: EntrySetup, contract: Contract, quote: Quote, at: datetime):
+        maturity = None
+        mid = (quote.bid + quote.ask) / 2
+        try:
+            maturity = session_close(contract.expiration)
+            estimate = estimate_greeks(spot=setup.bar.close, strike=contract.strike,
+                mid=mid, kind=contract.kind, at=at, maturity=maturity)
+            result = EntryResearch(at=at, contract_symbol=contract.symbol, spot=setup.bar.close,
+                strike=contract.strike, kind=contract.kind,
+                spot_at=setup.bar.available_at, quote_at=quote.timestamp, mid=mid, maturity=maturity,
+                status=estimate.status, delta=estimate.delta, iv=estimate.iv, reason=estimate.reason,
+                model=estimate.model, rate=estimate.rate, dividend_yield=estimate.dividend_yield,
+                year_basis=estimate.year_basis)
+        except Exception:
+            result = EntryResearch(at=at, contract_symbol=contract.symbol, spot=setup.bar.close,
+                strike=contract.strike, kind=contract.kind,
+                spot_at=setup.bar.available_at, quote_at=quote.timestamp, mid=mid, maturity=maturity,
+                status="unavailable", reason="Calculation unavailable")
+        self.market(setup.bar.symbol).entry_research = result
+        try:
+            self.store.record("greeks_research", {"underlying": setup.bar.symbol,
+                "config_version": self.state.config_version, **result.model_dump(mode="json")})
+        except Exception:
+            log.warning("Could not record option research")
+        return result
 
     async def enter_setups(self, setups: list[EntrySetup], at: datetime,
                            contracts: dict[Symbol, list[Contract]], quotes: dict[str, Quote],
@@ -678,7 +756,8 @@ class Engine:
             return
         await self.place(contract, "buy", quote.ask, at,
                          f"{s.settings.entry_preset}: {setup.direction}",
-                         signal_id=setup.signal_id, entry_spot=bar.close)
+                         signal_id=setup.signal_id, entry_spot=bar.close,
+                         entry_research=candidate.research)
 
     async def manage(self, quotes: dict[str, Quote], at: datetime):
         s = self.state
@@ -694,8 +773,10 @@ class Engine:
             s.halted_date = at.astimezone(ET).date().isoformat()
             s.paused, s.pause_reason = True, "Daily loss limit"
             if new_halt:
+                message = f"PAPER daily loss halt: day P&L ${s.day_pnl:+.2f}; entries paused."
+                self.record_notification(f"{s.halted_date}:daily_halt", "daily_halt", at, message)
                 self.persist()
-                self.notify(f"PAPER daily loss halt: day P&L ${s.day_pnl:+.2f}; entries paused.")
+                self.notify(message)
         if p:
             reason = exit_reason(p, quote, at, self.market(p.contract.underlying).bias, flatten=s.flatten_requested,
                                  daily_halt=s.halted_date == s.session_date)

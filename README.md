@@ -100,9 +100,10 @@ See [indicator attribution](THIRD_PARTY_NOTICES.md).
 The dashboard separates the original Pine verdict from entry alignment. Conflicting
 inputs show **Mixed signals** and block entries with the alignment filter enabled.
 Missing calculations fail closed. Stale candles show **No fresh signal** with the
-last completed-candle time. Disable the alignment checkbox only to compare the original
-signal policy; replay and paper execution use the same selected setting. This filter
-enforces directional consistency; it does not establish improved profitability.
+last completed-candle time. The optional session pivot filter uses confirmed highs
+and lows from the current session only. It defaults to off. Disable both entry
+filters to compare the original signal policy. Replay and paper execution use the
+same settings.
 
 Existing ledgers upgrade the entry policy once, incrementing configuration/revision
 numbers while preserving account P&L, positions, and existing exit settings.
@@ -186,3 +187,7 @@ The chart overlays VWAP and EMA 9/20/50 using saved completed-bar calculations.
 An open position can show its underlying signal-candle close as an entry spot guide.
 Optional headless fill, halt, and reconciliation alerts are configured privately in
 `.env`; see [operations](docs/OPERATIONS.md#webhook-alerts).
+Activity shows delivery health and offers opt-in browser chimes with volume control.
+Selected contracts also record research-only Delta/IV estimates and their sampled
+inputs. These estimates never change selection or trading permissions; see
+[model assumptions and limitations](docs/GREEKS.md).

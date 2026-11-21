@@ -165,8 +165,9 @@ async def run_backtest(path: Path, config: Settings, *, latency_ms: int = 250,
             # Rejected bars leave the engine on the previous accepted candle and bias.
             evaluated = entries and s.last_bar is not previous
             signal = evaluated and qualifying(config, s.bias, bar, previous)
-            if (evaluated and config.require_alignment and not signal
-                and qualifying(config.model_copy(update={"require_alignment": False}), s.bias, bar, previous)):
+            if (evaluated and (config.require_alignment or config.require_session_pivots) and not signal
+                and qualifying(config.model_copy(update={"require_alignment": False,
+                                                         "require_session_pivots": False}), s.bias, bar, previous)):
                 counts["alignment_blocks"] += 1
             if signal:
                 counts["signals"] += 1
