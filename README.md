@@ -128,6 +128,11 @@ bid/ask stream; import a suitable dataset rather than infer fills from option ba
 
 ## Local development
 
+The read-only Experiment tab supports a preregistered, 20-session simulated comparison
+of 5% and 8% trailing stops alongside the unchanged paper bot. See
+[the experiment protocol and setup](docs/EXPERIMENT.md) for the frozen settings,
+coverage requirements, isolated worker, scorecard, and deterministic replay command.
+
 Python 3.12–3.14, Node 24, and pnpm 11.25.0:
 
 ```sh

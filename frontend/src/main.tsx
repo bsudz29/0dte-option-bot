@@ -7,6 +7,7 @@ import './style.css';
 import { MarketChart } from './PriceChart';
 import { AlertPanel, useBrowserSound } from './Alerts';
 import { EntryActivity, ReplayEvaluations } from './EntryActivity';
+import { ShadowExperiment } from './ShadowExperiment';
 import './secondary.css';
 
 const dollars = (n: number | null | undefined) => n == null ? '—' : new Intl.NumberFormat('en-US', {
@@ -325,7 +326,7 @@ function App() {
   return <div className="app-shell"><a className="skip-link" href="#main">Skip to content</a>
     <header className="masthead"><div className="masthead-inner">
       <Brand/>
-      <nav aria-label="Main navigation">{['Overview', 'Strategy', 'Backtests', 'Activity'].map(label =>
+      <nav aria-label="Main navigation">{['Overview', 'Strategy', 'Backtests', 'Experiment', 'Activity'].map(label =>
         <button key={label} aria-current={tab === label ? 'page' : undefined} onClick={() => setTab(label)}>{label}</button>
       )}</nav>
       <div className="masthead-status"><span className={`connection ${connected && !stale ? '' : 'offline'}`}><i aria-hidden="true"/><span className="connection-text">{connected && !stale ? 'Desk connected' : 'Reconnecting'}</span></span>
@@ -334,11 +335,11 @@ function App() {
       </div>
     </div></header>
     <main id="main" className="workspace" tabIndex={-1}><div className="page-heading"><div>
-      <h1>{tab === 'Overview' ? 'Trading overview' : tab === 'Strategy' ? 'Strategy settings' : tab === 'Backtests' ? 'Backtests' : 'Engine activity'}</h1>
+      <h1>{tab === 'Overview' ? 'Trading overview' : tab === 'Strategy' ? 'Strategy settings' : tab === 'Experiment' ? 'Trailing stop experiment' : tab === 'Backtests' ? 'Backtests' : 'Engine activity'}</h1>
       <p className="session-clock"><span>{new Date(tick).toLocaleDateString('en-US', {timeZone: 'America/New_York', weekday: 'short', month: 'short', day: 'numeric', year: 'numeric'})}</span><time dateTime={new Date(tick).toISOString()}>{clock(new Date(tick).toISOString())} ET</time></p>
-    </div><div className="bot-controls">{controls}</div></div>
+    </div>{tab !== 'Experiment' && <div className="bot-controls">{controls}</div>}</div>
     {message && <div className="toast" role="status"><Activity size={17}/><span>{message}</span><button className="text-button" onClick={() => setMessage('')}>Dismiss</button></div>}
-    {!data ? <section className="panel empty-state"><RefreshCw size={24}/><p>Loading engine state…</p></section> : <>
+    {!data ? <section className="panel empty-state"><RefreshCw size={24}/><p>Loading engine state…</p></section> : tab === 'Experiment' ? <ShadowExperiment data={data.shadow_experiment} connected={connected}/> : <>
       <div className={`status-strip ${data.error || stale || !data.connected ? 'attention' : ''}`}><div><span className={`status-dot ${data.paused || stale || !data.connected ? 'idle' : ''}`}/><strong>{stale ? 'Engine offline' : data.paused ? 'Bot paused' : !data.connected ? 'Waiting for data' : 'Bot running'}</strong><span className="status-description">{data.error || (stale ? 'Check the engine service. Broker exposure may still exist.' : data.paused ? data.pause_reason : !data.connected ? 'Entries blocked while market data reconnects.' : 'Entries enabled. Monitoring exits.')}</span></div><span className="small mono">{data.settings.enabled_symbols.join(' / ')} · 0DTE</span></div>
       {data.feed_quality !== 'real' && <div className="feed-notice"><CircleHelp size={15}/><span>{data.feed_quality === 'unconfigured' ? 'Market data is not configured.' : 'Development feed · Indicative or limited coverage. Paper results cannot validate scalping performance.'}</span></div>}
       {tab === 'Overview' && !stale && connected && data.alert_status?.status === 'degraded' && <div className="feed-notice"><span>Webhook delivery is degraded.</span><button className="text-button" onClick={() => setTab('Activity')}>View delivery status</button></div>}

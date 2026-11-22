@@ -147,12 +147,14 @@ label { display: block; }
   .market-grid { grid-template-columns: minmax(0, 1fr) minmax(245px, 34%); }
   .position-grid { grid-template-columns: 1fr 1fr; }
 }
-@media (max-width: 730px) {
+@media (max-width: 910px) {
   .masthead-inner { flex-wrap: wrap; gap: 0; min-height: 54px; }
   .masthead .brand { margin: 13px 0; font-size: 26px; }
   .masthead nav { order: 1; flex-basis: 100%; border-top: 1px solid #41474f; gap: 0; }
   .masthead nav button { flex: 1; min-height: 43px; }
   .masthead nav button[aria-current="page"]::after { inset-inline: 0; }
+}
+@media (max-width: 730px) {
   .workspace { padding-top: 22px; }
   .page-heading { flex-wrap: wrap; gap: 13px; margin-bottom: 16px; }
   .bot-controls button { min-height: 40px; }
@@ -181,5 +183,7 @@ label { display: block; }
   .masthead-status { gap: 5px; }
   .paper-label { font-size: 9px; padding: 2px 4px; }
   .connection-text { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
-  .masthead nav button { padding-inline: 5px; }
+}
+@media (max-width: 420px) {
+  .masthead nav button { min-width: 0; font-size: 12px; padding-inline: 2px; }
 }

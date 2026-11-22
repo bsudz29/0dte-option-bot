@@ -5,7 +5,7 @@ import math
 import tempfile
 import uuid
 from contextlib import asynccontextmanager
-from datetime import timedelta
+from datetime import date, timedelta
 from pathlib import Path
 
 from zero_dte.api import create_app
@@ -22,10 +22,13 @@ from zero_dte.models import (
     NotificationEvent,
     Position,
     Quote,
+    Settings,
     SpotQuote,
     now_utc,
 )
-from zero_dte.rules import ET
+from zero_dte.rules import ET, session_close
+from zero_dte.shadow import PairedShadowRunner, Score
+from zero_dte.shadow_models import ShadowProtocol
 
 root = Path(tempfile.mkdtemp(prefix="zero-dte-ui-"))
 app = create_app(root, password="browser-test-password", frontend=Path("frontend/dist"))
@@ -86,6 +89,53 @@ async def lifespan(_):
 
 
 app.router.lifespan_context = lifespan
+
+
+@app.post("/__test/shadow")
+def shadow(body: dict):
+    directory = root / "shadow"
+    directory.mkdir(exist_ok=True)
+    protocol_file, status_file = directory / "protocol.json", directory / "status.json"
+    mode = body["mode"]
+    if mode == "disabled":
+        protocol_file.unlink(missing_ok=True)
+        status_file.unlink(missing_ok=True)
+        return {}
+    at = now_utc()
+    day = date(2026, 11, 23)
+    dates = []
+    while len(dates) < 20:
+        if session_close(day):
+            dates.append(day.isoformat())
+        day += timedelta(days=1)
+    protocol = ShadowProtocol(id="browser-shadow-fixture", created_at=at - timedelta(days=1),
+        baseline=Settings(trailing_distance_pct=5, enabled_symbols=["SPY", "QQQ"]),
+        starting_equity=249.68, session_dates=tuple(dates))
+    protocol_file.write_text(protocol.model_dump_json())
+    runner = PairedShadowRunner(protocol)
+    rows = list(runner.sessions.values())
+    if mode in {"collecting", "stale"}:
+        rows[0].status = "active"
+        runner.active = rows[0]
+    if mode == "incomplete":
+        rows[0].status = "incomplete"
+        rows[0].reasons.add("Missing opening bars for QQQ")
+    if mode in {"completed", "partial_final"}:
+        for row in rows:
+            row.status = "valid"
+            row.scores = {
+                "5": Score(net=2, peak=3, drawdown=1, trades=2, wins=1, losses=1,
+                           profit=3, loss=1, seconds=140, giveback=1, skips=1, busy=2),
+                "8": Score(net=-1, peak=1, low=-1, drawdown=2, trades=3, wins=1, losses=2,
+                           profit=3, loss=4, seconds=390, giveback=3, skips=2, busy=4),
+            }
+        if mode == "partial_final":
+            rows[-1].status = "incomplete"
+            rows[-1].reasons.add("Missing closing quote")
+    heartbeat = at - timedelta(minutes=5) if mode == "stale" else at
+    result = {**runner.snapshot(), "protocol_id": protocol.id, "heartbeat": heartbeat.isoformat()}
+    status_file.write_text(json.dumps(result))
+    return {"dates": dates}
 
 
 @app.post("/__test/entry-activity")

@@ -82,6 +82,7 @@ async def engine_service():
     try:
         async with WebhookAlerts.from_env() as alerts:
             await run_engine(store, broker, provider, stop, fallback=fallback, alerts=alerts,
+                             shadow_enabled=os.getenv("SHADOW_EXPERIMENT_ENABLED", "false").lower() == "true",
                              allow_indicative=os.getenv("ALLOW_INDICATIVE_PAPER", "false").lower() == "true")
     finally:
         await provider.close()
@@ -277,8 +278,10 @@ def main():
         logging.getLogger(name).setLevel(logging.WARNING)
     parser = argparse.ArgumentParser(description="ETF paper-only options bot")
     commands = parser.add_subparsers(dest="command", required=True)
-    for name in ("engine", "api", "worker", "robinhood-login"):
+    for name in ("engine", "api", "worker", "robinhood-login", "shadow", "shadow-register"):
         commands.add_parser(name)
+    shadow_replay = commands.add_parser("shadow-replay")
+    shadow_replay.add_argument("--output", type=Path)
     replay = commands.add_parser("backtest")
     replay.add_argument("dataset", type=Path)
     replay.add_argument("--latency-ms", type=int, default=250)
@@ -309,6 +312,27 @@ def main():
             asyncio.run(worker())
     elif args.command == "robinhood-login":
         asyncio.run(robinhood_login())
+    elif args.command == "shadow-register":
+        from .shadow_runtime import register
+
+        protocol = register(directory())
+        print(f"Registered {protocol.id}: {protocol.session_dates[0]} to {protocol.session_dates[-1]} "
+              "(10 initial + 10 held-out sessions); active settings unchanged")
+    elif args.command == "shadow":
+        from .shadow_runtime import worker as shadow_worker
+
+        async def serve_shadow():
+            await shadow_worker(directory(), stop_event())
+        asyncio.run(serve_shadow())
+    elif args.command == "shadow-replay":
+        from .shadow_runtime import replay as shadow_replay_run
+
+        result = asyncio.run(shadow_replay_run(directory()))
+        rendered = json.dumps(result, allow_nan=False, indent=2) + "\n"
+        if args.output:
+            args.output.write_text(rendered)
+        else:
+            print(rendered)
     elif args.command == "backtest":
         result = asyncio.run(run_backtest(args.dataset, Settings(symbol=args.symbol), latency_ms=args.latency_ms,
                                           slippage=args.slippage))

@@ -15,15 +15,21 @@ case "${1:-help}" in
     chmod 700 data data/secrets backups
     echo 'Initialized. Set DASHBOARD_PASSWORD and paper credentials in .env, then run scripts/bot start.'
     ;;
-  start) docker compose up -d --build api engine ;;
+  start)
+    docker compose up -d --build api engine
+    if [ -f data/shadow/protocol.json ] && [ "$(sed -n 's/^SHADOW_EXPERIMENT_ENABLED=//p' .env)" = true ]; then
+      docker compose --profile experiment up -d shadow
+    fi
+    ;;
   stop)
     echo 'Requesting graceful shutdown. Inspect broker exposure if closing cannot complete.'
     docker compose stop engine
-    docker compose stop api worker
+    docker compose --profile experiment stop api worker shadow
     ;;
   status) docker compose ps ;;
   logs) docker compose logs --tail=100 -f "${2:-engine}" ;;
   research) docker compose --profile research up -d worker ;;
+  experiment) docker compose --profile experiment up -d shadow ;;
   backup)
     task_stamp=$(date -u +%Y%m%dT%H%M%SZ)
     docker compose exec -T api python -m zero_dte.cli backup "/data/backup-$task_stamp.sqlite3"
@@ -31,5 +37,5 @@ case "${1:-help}" in
     chmod 600 "backups/$task_stamp.sqlite3"
     docker compose exec -T api rm "/data/backup-$task_stamp.sqlite3"
     ;;
-  *) echo 'Usage: scripts/bot {init|start|stop|status|logs [service]|research|backup}' ;;
+  *) echo 'Usage: scripts/bot {init|start|stop|status|logs [service]|research|experiment|backup}' ;;
 esac

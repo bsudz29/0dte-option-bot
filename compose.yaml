@@ -56,3 +56,20 @@ services:
     mem_limit: 224m
     cpus: 0.75
     stop_grace_period: 10s
+  shadow:
+    <<: *service
+    profiles: [experiment]
+    command: [python, -m, zero_dte.cli, shadow]
+    # This worker can only read captured observations and write experiment files.
+    env_file: []
+    network_mode: none
+    volumes:
+      - ./data/shadow:/data/shadow
+    mem_limit: 224m
+    cpus: 0.5
+    stop_grace_period: 10s
+    healthcheck:
+      test: [CMD, python, -c, "import json; from datetime import datetime,UTC; s=json.load(open('/data/shadow/status.json')); assert s.get('status')!='error' and (datetime.now(UTC)-datetime.fromisoformat(s['heartbeat'])).total_seconds()<15"]
+      interval: 20s
+      timeout: 5s
+      retries: 3

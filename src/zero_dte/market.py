@@ -3,7 +3,8 @@ from __future__ import annotations
 import asyncio
 import json
 import os
-from contextlib import AsyncExitStack
+from contextlib import AsyncExitStack, contextmanager
+from contextvars import ContextVar
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Protocol
@@ -170,6 +171,19 @@ class FileTokenStorage:
         self.write("client", info)
 
 
+_auxiliary_read = ContextVar("auxiliary_market_read", default=False)
+
+
+@contextmanager
+def auxiliary_data_read():
+    """An optional read must not tear down the active trader's shared transport."""
+    token = _auxiliary_read.set(True)
+    try:
+        yield
+    finally:
+        _auxiliary_read.reset(token)
+
+
 class RobinhoodData:
     name, quality = "Robinhood MCP", "real"
     ALLOWED = frozenset({"get_equity_historicals", "get_option_chains",
@@ -294,7 +308,11 @@ class RobinhoodData:
     async def call(self, name: str, arguments: dict) -> dict:
         if name not in self.ALLOWED:
             raise ValueError("Robinhood trading/account tools are disabled in this adapter")
-        await self.start()
+        if _auxiliary_read.get():
+            if self.session is None:
+                raise RuntimeError("Optional market read requires an existing connection")
+        else:
+            await self.start()
         session = self.session
         try:
             # The SDK's default request timeout is None. An HTTP timeout alone does not
@@ -304,7 +322,8 @@ class RobinhoodData:
                     seconds=self.RPC_TIMEOUT
                 ))
         except Exception as error:
-            await self._invalidate(session)
+            if not _auxiliary_read.get():
+                await self._invalidate(session)
             raise RuntimeError(f"Robinhood data request failed ({type(error).__name__}); reconnecting") from None
         if result.isError:
             raise RuntimeError(f"Robinhood read-only tool failed: {name}")

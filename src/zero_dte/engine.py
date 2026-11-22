@@ -46,6 +46,7 @@ from .rules import (
     qualifying,
     session_close,
 )
+from .shadow_live import LiveShadowTap
 from .storage import Store
 
 log = logging.getLogger(__name__)
@@ -913,15 +914,19 @@ class MarketPoll:
     contracts: list[Contract] = field(default_factory=list)
 
 
-async def run_engine(store: Store, broker: Broker, provider, stop: asyncio.Event, **kwargs):
-    async with DiagnosticEvents(store) as diagnostic_events:
+async def run_engine(store: Store, broker: Broker, provider, stop: asyncio.Event,
+                     *, shadow_enabled=False, **kwargs):
+    async with DiagnosticEvents(store) as diagnostic_events, LiveShadowTap(
+        store.directory, shadow_enabled
+    ) as shadow:
         return await _run_engine(store, broker, provider, stop,
-                                 diagnostic_events=diagnostic_events, **kwargs)
+                                 diagnostic_events=diagnostic_events, shadow=shadow, **kwargs)
 
 
 async def _run_engine(store: Store, broker: Broker, provider, stop: asyncio.Event,
                      *, fallback=None, allow_indicative=False, bar_request_timeout_seconds=45,
-                     alerts: WebhookAlerts | None = None, diagnostic_events: DiagnosticEvents):
+                     alerts: WebhookAlerts | None = None, diagnostic_events: DiagnosticEvents,
+                     shadow: LiveShadowTap):
     engine = Engine(store, broker, allow_indicative=allow_indicative, alerts=alerts,
                     diagnostic_events=diagnostic_events)
     s = engine.state
@@ -933,9 +938,11 @@ async def _run_engine(store: Store, broker: Broker, provider, stop: asyncio.Even
     coordinator = MinuteCoordinator()
     reconciliation_alerted = False
     engine.persist()
+    shadow.control(engine)
 
     async def read_quotes(symbols):
         quotes = await provider.quotes(symbols)
+        shadow.quotes(symbols, quotes, now_utc())
         for quote in quotes.values():
             store.record("quote", quote.model_dump(mode="json"))
         return quotes
@@ -943,9 +950,16 @@ async def _run_engine(store: Store, broker: Broker, provider, stop: asyncio.Even
     async def read_bars(poll, since, at, kwargs):
         result = await provider.bars(since, at, **kwargs)
         poll.bar_arrived_mono = monotonic()
+        shadow.bars(kwargs.get("symbol", "SPY"), result, now_utc())
+        return result
+
+    async def read_contracts(spot, at, distance, kwargs):
+        result = await provider.contracts(spot, at, max_distance_pct=distance, **kwargs)
+        shadow.contracts(kwargs.get("symbol", "SPY"), result, now_utc())
         return result
 
     while True:
+        shadow.preempt()
         at = now_utc()
         if stop.is_set() and shutdown_deadline is None:
             shutdown_deadline = at + timedelta(seconds=60)
@@ -966,6 +980,7 @@ async def _run_engine(store: Store, broker: Broker, provider, stop: asyncio.Even
                                       "Review the dashboard and paper account.")
                         reconciliation_alerted = True
                 last_reconcile = at
+            shadow.control(engine)
             # Existing exposure always gets the first quote read of the loop.
             quotes = {}
             if s.position:
@@ -976,6 +991,7 @@ async def _run_engine(store: Store, broker: Broker, provider, stop: asyncio.Even
                     if fallback is None:
                         raise
                     quotes = await fallback.quotes(symbols)
+                    shadow.emit("gap", {"reason": "primary exit quote feed unavailable"})
                     s.error = "Primary feed failed; Alpaca quotes used only for closing management"
             await engine.manage(quotes, now_utc())
             enabled = s.settings.enabled_symbols
@@ -1050,8 +1066,8 @@ async def _run_engine(store: Store, broker: Broker, provider, stop: asyncio.Even
                                      or poll.distance != s.settings.max_strike_distance_pct)
                                     and not s.position and poll.contracts_task is None):
                                     poll.distance = s.settings.max_strike_distance_pct
-                                    poll.contracts_task = asyncio.create_task(provider.contracts(
-                                        bars[-1].close, at, max_distance_pct=poll.distance, **kwargs))
+                                    poll.contracts_task = asyncio.create_task(read_contracts(
+                                        bars[-1].close, at, poll.distance, kwargs))
                                     poll.last_contracts = at
                                 completed = [bar for bar in bars if bar.available_at <= now_utc()]
                                 for index, bar in enumerate(completed):
@@ -1075,6 +1091,7 @@ async def _run_engine(store: Store, broker: Broker, provider, stop: asyncio.Even
                         market.market_data_requested_at = at
                         poll.last_bars = at
                 except Exception as error:
+                    shadow.emit("gap", {"reason": f"{symbol} market observation unavailable"})
                     market.market_connected = False
                     market.market_error = f"{type(error).__name__}: market data unavailable"
                     log.error("%s data operation failed (%s)", symbol, type(error).__name__)
@@ -1092,12 +1109,15 @@ async def _run_engine(store: Store, broker: Broker, provider, stop: asyncio.Even
             elif s.error and s.reconciled and not s.position:
                 s.error = None
         except Exception as error:
+            shadow.emit("gap", {"reason": "primary broker or data operation unavailable"})
             s.error = f"{type(error).__name__}: broker/data operation failed; entries blocked"
             s.connected = False
             log.error("Engine operation failed (%s)", type(error).__name__)
         finally:
             s.heartbeat = now_utc()
             engine.persist()
+            shadow.control(engine)
+            shadow.tick(s.heartbeat)
         if shutdown_deadline and not s.position and not s.order:
             break
         if shutdown_deadline and now_utc() >= shutdown_deadline:
@@ -1109,6 +1129,7 @@ async def _run_engine(store: Store, broker: Broker, provider, stop: asyncio.Even
         if now_mono - last_prune_mono >= 900:
             store.prune()
             last_prune_mono = now_mono
+        shadow.schedule(provider, deadline_seconds=coordinator.sleep_seconds(monotonic()))
         await asyncio.sleep(coordinator.sleep_seconds(monotonic()))
     tasks = [task for poll in polls.values()
              for task in (poll.bars_task, poll.contracts_task, poll.live_task) if task]

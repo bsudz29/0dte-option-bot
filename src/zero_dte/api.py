@@ -21,6 +21,7 @@ from pydantic import Field
 from .backtest import dataset_path
 from .models import MarketState, Model, Settings, now_utc
 from .rules import ET, entry_alignment, session_close
+from .shadow_runtime import read_status as shadow_status
 from .storage import Store
 
 
@@ -189,6 +190,7 @@ def create_app(directory: str | Path | None = None, *, password: str | None = No
                    for symbol in state.settings.enabled_symbols}
         shared = state.model_dump(mode="json", exclude={"bars", "indicator_points", "markets"})
         return {**shared, **markets[state.settings.symbol], "markets": markets,
+                "shadow_experiment": shadow_status(store.directory),
                 "equity": state.equity, "day_pnl": state.day_pnl,
                 "unrealized": state.unrealized, "engine_stale": stale,
                 "server_time": now_utc().isoformat(), "backtest_allowed": allowed,

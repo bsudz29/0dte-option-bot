@@ -102,7 +102,29 @@ export type Report = {
 };
 export type Job = {id: string; dataset: string; status: string; result: Report | {error: string} | null;
   created_at: string};
+export type ShadowMetrics = {
+  net_pnl: number | null; max_drawdown: number | null; payoff_ratio: number | null;
+  win_rate: number | null; average_hold_seconds: number | null; average_peak_giveback: number | null;
+  skipped_opportunities: number; busy_qualifying_bars: number; trades: number;
+};
+export type ShadowPair = Partial<Record<'5' | '8', ShadowMetrics>>;
+export type ShadowSession = {
+  date: string; phase: 'initial' | 'heldout'; status: 'scheduled' | 'active' | 'valid' | 'incomplete';
+  reasons: string[]; variants: ShadowPair;
+};
+export type ShadowProtocol = {
+  id: string; created_at: string; starting_equity: number; baseline: Settings;
+  session_dates: string[]; latency_ms: number; slippage: number; ranking_window_seconds: number;
+};
+export type ShadowSnapshot = {
+  enabled: boolean; status: string; stale?: boolean; heartbeat?: string | null; protocol?: ShadowProtocol | null;
+  sessions_closed?: number; valid_pairs?: number; variants?: ShadowPair; sessions?: ShadowSession[];
+  current_session?: ShadowSession | null;
+  heldout?: {valid_pairs: number; required_pairs: number; mean_paired_net_pnl: number | null;
+    no_worse_max_drawdown: boolean | null};
+};
 export type Snapshot = {
+  shadow_experiment: ShadowSnapshot;
   markets: Record<Symbol, MarketSnapshot>;
   server_time: string; alert_status: AlertStatus; notification_events: NotificationEvent[];
   entry_research: EntryResearch | null;
