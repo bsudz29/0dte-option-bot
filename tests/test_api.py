@@ -41,6 +41,20 @@ def test_authentication_session_cookie_and_logout(client):
     assert client.get("/api/status").status_code == 401
 
 
+def test_optional_experiment_reader_failure_keeps_trading_status_available(client, monkeypatch):
+    import zero_dte.api as api
+
+    def broken(_directory):
+        raise AttributeError("private transport diagnostics must not appear")
+    monkeypatch.setattr(api, "shadow_status", broken)
+    login(client)
+    response = client.get("/api/status")
+    assert response.status_code == 200
+    assert response.json()["equity"] == 200
+    assert response.json()["shadow_experiment"] == {"enabled": True, "status": "error", "stale": True}
+    assert "private transport" not in response.text
+
+
 def test_csrf_origin_and_body_validation(client):
     headers = login(client)
     command = {"id": str(uuid.uuid4()), "kind": "pause"}

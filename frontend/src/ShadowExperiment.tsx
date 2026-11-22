@@ -120,7 +120,7 @@ export function ShadowExperiment({data, connected}: {data?: ShadowSnapshot; conn
     <section className="study-intro" aria-label="Experiment status">
       <div><strong className={'study-state state-' + status}>{statusLabels[status] ?? 'Status unavailable'}</strong>
         <p>{statusNotes[status] ?? statusNotes.error}</p></div>
-      {data?.heartbeat && <p>Recorder update <time dateTime={data.heartbeat}>{et.format(new Date(data.heartbeat))}</time></p>}
+      {data?.heartbeat && <p>Study update <time dateTime={data.heartbeat}>{et.format(new Date(data.heartbeat))}</time></p>}
     </section>
     {protocol && <>
       <section className="panel study-progress" aria-labelledby="study-progress-title"><header className="panel-head">

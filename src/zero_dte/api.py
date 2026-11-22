@@ -156,6 +156,11 @@ def create_app(directory: str | Path | None = None, *, password: str | None = No
 
     def snapshot():
         state, _ = store.load()
+        try:
+            study = shadow_status(store.directory)
+        except Exception:
+            # Optional experiment corruption must not hide the trading desk or controls.
+            study = {"enabled": True, "status": "error", "stale": True}
         stale = state.heartbeat is None or (now_utc() - state.heartbeat).total_seconds() > 10
         allowed, reason = can_backtest(store, low_memory)
         quote_age = (now_utc() - state.position.last_quote_at).total_seconds() if (
@@ -190,7 +195,7 @@ def create_app(directory: str | Path | None = None, *, password: str | None = No
                    for symbol in state.settings.enabled_symbols}
         shared = state.model_dump(mode="json", exclude={"bars", "indicator_points", "markets"})
         return {**shared, **markets[state.settings.symbol], "markets": markets,
-                "shadow_experiment": shadow_status(store.directory),
+                "shadow_experiment": study,
                 "equity": state.equity, "day_pnl": state.day_pnl,
                 "unrealized": state.unrealized, "engine_stale": stale,
                 "server_time": now_utc().isoformat(), "backtest_allowed": allowed,
