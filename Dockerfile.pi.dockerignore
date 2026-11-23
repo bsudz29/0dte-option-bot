@@ -1,0 +1,7 @@
+**
+!requirements.lock
+!src/
+!src/**
+!frontend/
+!frontend/dist/
+!frontend/dist/**

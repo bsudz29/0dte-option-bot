@@ -106,6 +106,9 @@ function Heldout({value, finished}: {value: ShadowSnapshot['heldout']; finished:
 
 export function ShadowExperiment({data, connected}: {data?: ShadowSnapshot; connected: boolean}) {
   const protocol = data?.protocol;
+  const amendment = data?.implementation_amendment;
+  const timing = amendment?.kind === 'minute_ranking_timing' ? amendment
+    : amendment?.prior_amendment?.kind === 'minute_ranking_timing' ? amendment.prior_amendment : null;
   const status = !data ? 'error' : !data.enabled ? 'disabled'
     : data.status === 'completed' || data.status === 'error' ? data.status
     : data.stale || !connected ? 'stale' : data.status;
@@ -122,10 +125,14 @@ export function ShadowExperiment({data, connected}: {data?: ShadowSnapshot; conn
         <p>{statusNotes[status] ?? statusNotes.error}</p></div>
       {data?.heartbeat && <p>Study update <time dateTime={data.heartbeat}>{et.format(new Date(data.heartbeat))}</time></p>}
     </section>
-    {data?.implementation_amendment?.kind === 'minute_ranking_timing' && <p className="panel-note" role="note">
-      Entry timing amended {et.format(new Date(data.implementation_amendment.effective_at!))}.
-      {' '}Ranking now waits up to {data.implementation_amendment.ranking_window_seconds_after} seconds.
+    {timing && <p className="panel-note" role="note">
+      Entry timing amended {et.format(new Date(timing.effective_at!))}.
+      {' '}Ranking now waits up to {timing.ranking_window_seconds_after} seconds.
       {' '}The session containing the change is excluded from paired results; risk settings and scheduled dates are unchanged.
+    </p>}
+    {amendment?.kind === 'feed_capture_recovery' && <p className="panel-note" role="note">
+      Feed and recording recovery amended {et.format(new Date(amendment.effective_at!))}.
+      {' '}Trading settings and scheduled dates are unchanged. Earlier incomplete sessions remain excluded.
     </p>}
     {protocol && <>
       <section className="panel study-progress" aria-labelledby="study-progress-title"><header className="panel-head">

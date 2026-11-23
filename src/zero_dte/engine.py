@@ -14,6 +14,7 @@ import httpx
 from .alerts import WebhookAlerts
 from .broker import Broker
 from .diagnostic_events import DiagnosticEvents
+from .feed_recovery import failure_category, read_exit_quotes
 from .greeks import estimate_greeks
 from .indicator import BiasIndicator
 from .models import (
@@ -945,6 +946,7 @@ async def run_engine(store: Store, broker: Broker, provider, stop: asyncio.Event
 
 async def _run_engine(store: Store, broker: Broker, provider, stop: asyncio.Event,
                      *, fallback=None, allow_indicative=False, bar_request_timeout_seconds=45,
+                     exit_quote_timeout_seconds=3.0, fallback_quote_timeout_seconds=3.0,
                      alerts: WebhookAlerts | None = None, diagnostic_events: DiagnosticEvents,
                      shadow: LiveShadowTap):
     engine = Engine(store, broker, allow_indicative=allow_indicative, alerts=alerts,
@@ -1004,15 +1006,8 @@ async def _run_engine(store: Store, broker: Broker, provider, stop: asyncio.Even
             # Existing exposure always gets the first quote read of the loop.
             quotes = {}
             if s.position:
-                symbols = [s.position.contract.symbol]
-                try:
-                    quotes = await read_quotes(symbols)
-                except Exception:
-                    if fallback is None:
-                        raise
-                    quotes = await fallback.quotes(symbols)
-                    shadow.emit("gap", {"reason": "primary exit quote feed unavailable"})
-                    s.error = "Primary feed failed; Alpaca quotes used only for closing management"
+                quotes = await read_exit_quotes(engine, read_quotes, fallback, shadow,
+                    primary_timeout=exit_quote_timeout_seconds, fallback_timeout=fallback_quote_timeout_seconds)
             await engine.manage(quotes, now_utc())
             enabled = s.settings.enabled_symbols
             bar_requests = []
@@ -1113,6 +1108,9 @@ async def _run_engine(store: Store, broker: Broker, provider, stop: asyncio.Even
                     shadow.emit("gap", {"reason": f"{symbol} market observation unavailable"})
                     market.market_connected = False
                     market.market_error = f"{type(error).__name__}: market data unavailable"
+                    engine.record_diagnostic("market_data_failure", {"symbol": symbol,
+                        "at": now_utc().isoformat(), "category": failure_category(error),
+                        "operation": getattr(error, "operation", "market_poll")})
                     log.error("%s data operation failed (%s)", symbol, type(error).__name__)
             # Launch the due watchlist reads as one batch, after per-market processing.
             # Slow requests stay independent; existing exposure was managed first.
@@ -1148,7 +1146,7 @@ async def _run_engine(store: Store, broker: Broker, provider, stop: asyncio.Even
             s.heartbeat = now_utc()
             engine.persist()
             shadow.control(engine)
-            shadow.tick(s.heartbeat)
+            shadow.tick(now_utc())
         if shutdown_deadline and not s.position and not s.order:
             break
         if shutdown_deadline and now_utc() >= shutdown_deadline:

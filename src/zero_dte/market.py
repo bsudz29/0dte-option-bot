@@ -15,6 +15,7 @@ from mcp.client.auth import OAuthClientProvider
 from mcp.client.streamable_http import streamable_http_client
 from mcp.shared.auth import OAuthClientInformationFull, OAuthClientMetadata, OAuthToken
 
+from .feed_recovery import RECOVERY_POLICY, MarketDataError, exit_read_active, failure_category
 from .models import (
     MAX_STRIKE_DISTANCE_PCT,
     SUPPORTED_SYMBOLS,
@@ -188,7 +189,7 @@ class RobinhoodData:
     name, quality = "Robinhood MCP", "real"
     ALLOWED = frozenset({"get_equity_historicals", "get_option_chains",
                          "get_option_instruments", "get_option_quotes", "get_equity_quotes"})
-    RPC_TIMEOUT = 20.0
+    RPC_TIMEOUT = RECOVERY_POLICY["market_rpc_timeout_seconds"]
     CLOSE_TIMEOUT = 3.0
 
     def __init__(self, directory: Path, *, redirect_handler=None, callback_handler=None):
@@ -201,6 +202,8 @@ class RobinhoodData:
         self.connection_task: asyncio.Task | None = None
         self.connection_error: str | None = None
         self.connection_lock = asyncio.Lock()
+        self._exit_reads = 0
+        self._pending_reconnect = None
         self.closed = False
         self.interactive = redirect_handler is not None or callback_handler is not None
 
@@ -225,12 +228,16 @@ class RobinhoodData:
         async with self.connection_lock:
             if self.closed:
                 raise RuntimeError("Robinhood provider is closed")
+            if self._pending_reconnect is self.session and self.session is not None and not self._exit_reads:
+                self._pending_reconnect = None
+                await self._disconnect_locked()
             if self.session is not None and self.connection_task and not self.connection_task.done():
                 return
             if self.connection_task is None or self.connection_task.done():
                 self.stack = AsyncExitStack()
                 self.ready, self.finished = asyncio.Event(), asyncio.Event()
                 self.connection_error = None
+                self._pending_reconnect = None
                 self.connection_task = asyncio.create_task(self._connection())
             try:
                 # A browser login can take several minutes; normal runtime connects cannot.
@@ -295,14 +302,20 @@ class RobinhoodData:
                 self.session = None
 
     async def reset(self):
-        """Discard an unhealthy session. The next read authenticates/reconnects normally."""
+        """Recover a failed transport without interrupting an in-flight held-book read."""
         async with self.connection_lock:
+            if self._exit_reads and self.session is not None:
+                self._pending_reconnect = self.session
+                return
             await self._disconnect_locked()
 
     async def _invalidate(self, session):
         async with self.connection_lock:
             # An older failed read must not close a connection already replaced by another caller.
             if session is not None and self.session is session:
+                if self._exit_reads:
+                    self._pending_reconnect = session
+                    return
                 await self._disconnect_locked()
 
     async def call(self, name: str, arguments: dict) -> dict:
@@ -314,23 +327,48 @@ class RobinhoodData:
         else:
             await self.start()
         session = self.session
+        critical = exit_read_active() and not _auxiliary_read.get()
+        if critical:
+            self._exit_reads += 1
         try:
-            # The SDK's default request timeout is None. An HTTP timeout alone does not
-            # bound waiting for an MCP response on a still-open SSE connection.
-            async with asyncio.timeout(self.RPC_TIMEOUT):
-                result = await session.call_tool(name, arguments, read_timeout_seconds=timedelta(
-                    seconds=self.RPC_TIMEOUT
-                ))
-        except Exception as error:
-            if not _auxiliary_read.get():
-                await self._invalidate(session)
-            raise RuntimeError(f"Robinhood data request failed ({type(error).__name__}); reconnecting") from None
-        if result.isError:
-            raise RuntimeError(f"Robinhood read-only tool failed: {name}")
-        raw = result.structuredContent
-        if raw is None:
-            raw = next(json.loads(c.text) for c in result.content if c.type == "text")
-        return raw.get("data", raw)
+            retries = 0 if _auxiliary_read.get() else RECOVERY_POLICY["tool_error_retries"]
+            for attempt in range(retries + 1):
+                try:
+                    async with asyncio.timeout(self.RPC_TIMEOUT):
+                        result = await session.call_tool(name, arguments, read_timeout_seconds=timedelta(
+                            seconds=self.RPC_TIMEOUT
+                        ))
+                except asyncio.CancelledError:
+                    if critical and session is self.session:
+                        self._pending_reconnect = session
+                    raise
+                except Exception as error:
+                    if not _auxiliary_read.get():
+                        await self._invalidate(session)
+                    raise MarketDataError(f"Robinhood data request failed ({type(error).__name__}); reconnecting",
+                        operation=name, category=failure_category(error)) from None
+                if not result.isError:
+                    break
+                if attempt == retries:
+                    raise MarketDataError(f"Robinhood read-only tool failed: {name}",
+                        operation=name, category="tool_error")
+                await asyncio.sleep(.05)
+            try:
+                raw = result.structuredContent
+                if raw is None:
+                    raw = next(json.loads(c.text) for c in result.content if c.type == "text")
+                if not isinstance(raw, dict) or not isinstance(raw.get("data", raw), dict):
+                    raise ValueError
+            except (ValueError, StopIteration, AttributeError, TypeError):
+                raise MarketDataError("Robinhood returned an invalid data object",
+                    operation=name, category="response_shape") from None
+            if critical and self._pending_reconnect is session:
+                # A successful priority request proves this transport is still usable.
+                self._pending_reconnect = None
+            return raw.get("data", raw)
+        finally:
+            if critical:
+                self._exit_reads -= 1
 
     async def bars(self, since, at, *, symbol: Symbol = "SPY"):
         # Respect the server's 5000-bar cap: request chunks of <= 2 extended-hours days.
@@ -419,6 +457,9 @@ class RobinhoodData:
 
     async def quotes(self, symbols):
         missing = [s for s in symbols if s not in self.ids]
+        if missing and _auxiliary_read.get():
+            raise MarketDataError("Optional quote mapping is not ready",
+                operation="get_option_quotes", category="mapping_unavailable")
         if missing:
             # Rebuild mapping after engine restart using OCC strikes from known bot contracts.
             for symbol in missing:

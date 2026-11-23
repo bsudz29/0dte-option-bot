@@ -41,7 +41,7 @@ def implementation_hash() -> str:
     root = Path(__file__).parent
     digest = hashlib.sha256()
     names = {"engine.py", "indicator.py", "rules.py", "models.py", "broker.py", "backtest.py",
-             "timing.py", "shadow.py", "shadow_models.py", "shadow_runtime.py", "shadow_live.py", "shadow_capture.py"}
+             "timing.py", "market.py", "feed_recovery.py", "shadow.py", "shadow_models.py", "shadow_runtime.py", "shadow_live.py", "shadow_capture.py"}
     for name in sorted(names):
         digest.update(name.encode())
         digest.update((root / name).read_bytes())

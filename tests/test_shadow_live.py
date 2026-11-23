@@ -97,7 +97,7 @@ async def test_auxiliary_cancellation_and_ranking_deadline_priority(tmp_path, pr
     assert tap.aux_task is None
     tap.schedule(provider)
     await asyncio.wait_for(started.wait(), 1)
-    assert len(calls[0]) == 64 and calls[0][:2] == symbols[:2]
+    assert len(calls[0]) == 20 and calls[0][:2] == symbols[:2]
     task = tap.aux_task
     tap.schedule(provider)
     assert tap.aux_task is task

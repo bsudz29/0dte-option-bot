@@ -8,6 +8,7 @@ from datetime import datetime, timedelta
 from functools import wraps
 from pathlib import Path
 
+from .feed_recovery import RECOVERY_POLICY, failure_category
 from .market import auxiliary_data_read
 from .models import now_utc
 from .rules import ET, session_close
@@ -150,15 +151,17 @@ class LiveShadowTap:
                 first, rest = demand[:2], demand[2:]
                 start = self.rotation % max(1, len(rest))
                 rotated = rest[start:] + rest[:start]
-                selected = first + rotated[:62]
-                self.rotation += 62
+                remaining = RECOVERY_POLICY["auxiliary_quote_batch_size"] - len(first)
+                selected = first + rotated[:remaining]
+                self.rotation += remaining
                 with auxiliary_data_read():
-                    async with asyncio.timeout(.75):
+                    async with asyncio.timeout(RECOVERY_POLICY["auxiliary_quote_timeout_seconds"]):
                         quotes = await provider.quotes(selected)
                 self.quotes(selected, quotes, now_utc())
             except asyncio.CancelledError:
                 raise
-            except Exception:
-                self.emit("gap", {"reason": "auxiliary quote collection unavailable"})
+            except Exception as error:
+                self.emit("gap", {"reason": "auxiliary quote collection unavailable",
+                    "category": failure_category(error)})
 
         self.aux_task = asyncio.create_task(collect(), name="shadow-extra-quotes")

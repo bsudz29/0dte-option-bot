@@ -6,12 +6,14 @@ from __future__ import annotations
 
 import asyncio
 import fcntl
+import hashlib
 import json
 import os
 import uuid
 from datetime import date, datetime, timedelta
 from pathlib import Path
 
+from .feed_recovery import RECOVERY_POLICY
 from .models import now_utc
 from .rules import ET, session_close
 from .shadow_capture import read_new
@@ -118,11 +120,50 @@ class CaptureReplay:
         self.amendment = None
         self.timing_effective_at = None
         self.timing_applied = False
+        self.ranking_after = None
+        recorded_amendment = amendment
+        validation_hash = current_hash
+        if isinstance(amendment, dict) and amendment.get("kind") == "feed_capture_recovery":
+            prior = amendment.get("prior_amendment", {})
+            previous_hash = amendment.get("previous_implementation_hash")
+            baseline_hash = hashlib.sha256(json.dumps(protocol.baseline.model_dump(mode="json"),
+                sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+            approved = (amendment.get("schema_version") == 1
+                and amendment.get("protocol_id") == protocol.id
+                and amendment.get("original_implementation_hash") == protocol.implementation_hash
+                and amendment.get("repaired_implementation_hash") == current_hash
+                and amendment.get("user_approved") is True
+                and amendment.get("parameters_changed") is False
+                and amendment.get("risk_settings_changed") is False
+                and amendment.get("schedule_changed") is False
+                and amendment.get("recovery_policy") == RECOVERY_POLICY
+                and amendment.get("baseline_sha256") == baseline_hash
+                and isinstance(previous_hash, str) and len(previous_hash) == 64
+                and all(c in "0123456789abcdef" for c in previous_hash)
+                and isinstance(prior, dict) and prior.get("kind") == "minute_ranking_timing"
+                and amendment.get("previous_implementation_hash") == prior.get("repaired_implementation_hash"))
+            if not approved:
+                raise ValueError("Experiment implementation changed; a matching approved amendment is required")
+            try:
+                approval = datetime.fromisoformat(amendment["approved_at"])
+                effective = datetime.fromisoformat(amendment["effective_at"])
+                previous_effective = datetime.fromisoformat(prior["effective_at"])
+                if (approval.utcoffset() is None or effective.utcoffset() is None
+                        or previous_effective.utcoffset() is None or effective < approval
+                        or approval < previous_effective or approval < protocol.created_at):
+                    raise ValueError
+                close = session_close(effective.astimezone(ET).date())
+                if close and close.replace(hour=9, minute=30) <= effective < close:
+                    raise ValueError
+            except (KeyError, ValueError, TypeError):
+                raise ValueError("Recovery maintenance requires an approved off-hours cutover") from None
+            validation_hash = amendment["previous_implementation_hash"]
+            amendment = prior
         if protocol.implementation_hash != current_hash:
             common = (isinstance(amendment, dict) and amendment.get("schema_version") == 1
                 and amendment.get("protocol_id") == protocol.id
                 and amendment.get("original_implementation_hash") == protocol.implementation_hash
-                and amendment.get("repaired_implementation_hash") == current_hash
+                and amendment.get("repaired_implementation_hash") == validation_hash
                 and amendment.get("user_approved") is True
                 and amendment.get("schedule_changed") is False)
             restore = (common and amendment.get("kind") == "shadow_indicator_restore"
@@ -151,9 +192,10 @@ class CaptureReplay:
                             or effective_at < protocol.created_at):
                         raise ValueError
                     self.timing_effective_at = effective_at
+                    self.ranking_after = amendment["ranking_window_seconds_after"]
             except (KeyError, TypeError, ValueError):
                 raise ValueError("Invalid amendment approval/cutover clock") from None
-            self.amendment = dict(amendment)
+            self.amendment = dict(recorded_amendment)
         self.protocol = protocol
         self.runner = PairedShadowRunner(protocol)
         self.cursor = None
@@ -167,7 +209,7 @@ class CaptureReplay:
 
     async def packet(self, kind, payload, at, elapsed):
         if self.timing_effective_at and not self.timing_applied and at >= self.timing_effective_at:
-            self.runner.amend_ranking(self.amendment["ranking_window_seconds_after"], self.timing_effective_at)
+            self.runner.amend_ranking(self.ranking_after, self.timing_effective_at)
             self.timing_applied = True
         self.sequence += 1
         frame = ShadowPacket(run_id=self.protocol.id, sequence=self.sequence,
