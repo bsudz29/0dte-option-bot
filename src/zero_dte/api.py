@@ -9,7 +9,7 @@ import secrets
 import time
 import uuid
 from collections import OrderedDict
-from datetime import timedelta
+from datetime import datetime, timedelta
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -56,6 +56,25 @@ def can_backtest(store: Store, low_memory: bool) -> tuple[bool, str]:
     if close and local.replace(hour=9, minute=30, second=0, microsecond=0) <= local < close:
         return False, "On the 1 GB Pi, backtests run outside regular market hours"
     return True, "Pi off-hours backtesting available"
+
+
+def compact_snapshot(payload: dict, previous: dict) -> dict:
+    """Per-connection chart cache; every new stream starts with complete series."""
+    result = {k: v for k, v in payload.items() if k not in {"bars", "indicator_points", "markets"}}
+    result["stream_version"] = 1
+    result["markets"] = {}
+    for symbol, market in payload["markets"].items():
+        row = dict(market)
+        series = {key: market[key] for key in ("bars", "indicator_points")}
+        if series == previous.get(symbol):
+            for key in series:
+                row.pop(key)
+        else:
+            previous[symbol] = series
+        result["markets"][symbol] = row
+    for symbol in set(previous) - set(payload["markets"]):
+        del previous[symbol]
+    return result
 
 
 def create_app(directory: str | Path | None = None, *, password: str | None = None,
@@ -210,8 +229,29 @@ def create_app(directory: str | Path | None = None, *, password: str | None = No
     def status():
         return snapshot()
 
+    @app.get("/api/heartbeat", dependencies=[Depends(authenticate)])
+    def heartbeat():
+        # Read only operational fields. Never load chart arrays, research or journals.
+        with store.connection() as db:
+            row = db.execute("""SELECT
+                json_extract(payload,'$.heartbeat') AS heartbeat,
+                json_extract(payload,'$.paused') AS paused,
+                json_extract(payload,'$.pause_reason') AS pause_reason,
+                json_extract(payload,'$.connected') AS connected,
+                json_extract(payload,'$.reconciled') AS reconciled,
+                json_extract(payload,'$.error') AS error
+                FROM state WHERE id=1""").fetchone()
+        value = dict(row) if row else {"heartbeat": None, "paused": True,
+            "pause_reason": "Waiting for the engine", "connected": False, "reconciled": False, "error": None}
+        for key in ("paused", "connected", "reconciled"):
+            value[key] = bool(value[key])
+        at = now_utc()
+        stamp = datetime.fromisoformat(value["heartbeat"]) if value["heartbeat"] else None
+        stale = stamp is None or stamp.utcoffset() is None or not 0 <= (at - stamp).total_seconds() <= 10
+        return {**value, "engine_stale": stale, "server_time": at.isoformat()}
+
     @app.get("/api/events")
-    async def events(request: Request, auth=Depends(authenticate)):
+    async def events(request: Request, compact: bool = False, auth=Depends(authenticate)):
         nonlocal sse_clients
         if sse_clients >= 8:
             raise HTTPException(429, "Too many dashboard connections")
@@ -219,6 +259,7 @@ def create_app(directory: str | Path | None = None, *, password: str | None = No
         async def stream():
             nonlocal sse_clients
             sse_clients += 1
+            series_cache = {}
             try:
                 while not await request.is_disconnected():
                     try:
@@ -227,7 +268,9 @@ def create_app(directory: str | Path | None = None, *, password: str | None = No
                         yield "event: expired\ndata: {}\n\n"
                         break
                     payload = await asyncio.to_thread(snapshot)
-                    yield "data: " + json.dumps(payload, allow_nan=False) + "\n\n"
+                    if compact:
+                        payload = compact_snapshot(payload, series_cache)
+                    yield "data: " + json.dumps(payload, allow_nan=False, separators=(",", ":")) + "\n\n"
                     await asyncio.sleep(2)
             finally:
                 sse_clients -= 1

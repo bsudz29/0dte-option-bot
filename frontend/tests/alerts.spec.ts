@@ -2,7 +2,7 @@ import { test, expect, Page } from '@playwright/test';
 
 type Probe = {
   starts: number[]; gains: number[]; contexts: number; resumedByGesture: boolean; messages: number;
-  ids: string[]; disconnect: () => void; reconnect: () => void; unsafeStatus: () => void;
+  healthy: boolean; ids: string[]; disconnect: () => void; reconnect: () => void; unsafeStatus: () => void;
 };
 type FixtureWindow = Window & {probe: Probe};
 
@@ -10,7 +10,7 @@ async function installProbe(page: Page) {
   await page.addInitScript(() => {
     const probe = (window as FixtureWindow).probe = {
       starts: [] as number[], gains: [] as number[], contexts: 0, resumedByGesture: false,
-      messages: 0, ids: [] as string[], disconnect() {}, reconnect() {}, unsafeStatus() {},
+      messages: 0, healthy: false, ids: [] as string[], disconnect() {}, reconnect() {}, unsafeStatus() {},
     };
     class AudioMock {
       state = 'suspended'; currentTime = 2; destination = {}; onstatechange = null;
@@ -36,6 +36,7 @@ async function installProbe(page: Page) {
           const payload = JSON.parse(last);
           probe.ids = payload.notification_events.map((e: {id: string}) => e.id);
           probe.messages++;
+          probe.healthy = !payload.engine_stale;
           if (!held) emit(last);
         });
         probe.disconnect = () => { held = true; this.dispatchEvent(new Event('error')); };
@@ -101,6 +102,9 @@ test('browser sounds require a gesture and skip history, duplicates and reconnec
     await expect(page.getByText('Engine offline', {exact:true})).toBeVisible();
     await notify(page, 'daily_halt');
   } finally { await page.request.post('/__test/delivery', {data:{state:'disabled'}}); }
+  // Stream connectivity is now independent of engine health. Wait for its first fresh
+  // frame to reset audio continuity before testing a subsequent new notification.
+  await expect.poll(() => page.evaluate(() => (window as FixtureWindow).probe.healthy)).toBe(true);
   await expect(page.getByText('Desk connected')).toBeVisible();
   expect(await tones()).toHaveLength(6);
   await notify(page, 'daily_halt');

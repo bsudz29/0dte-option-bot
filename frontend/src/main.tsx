@@ -9,6 +9,8 @@ import { AlertPanel, useBrowserSound } from './Alerts';
 import { EntryActivity, ReplayEvaluations } from './EntryActivity';
 import { ShadowExperiment } from './ShadowExperiment';
 import './secondary.css';
+import { hydrateSnapshot } from './stream';
+import { useEngineHealth } from './useEngineHealth';
 
 const dollars = (n: number | null | undefined) => n == null ? '—' : new Intl.NumberFormat('en-US', {
   style: 'currency', currency: 'USD', minimumFractionDigits: 2,
@@ -280,9 +282,11 @@ function ActivityLog({data, stale, sound}: {data: Snapshot; stale: boolean; soun
 
 function App() {
   const [csrf, setCsrf] = useState<string | null>(null), [initializing, setInitializing] = useState(true);
+  const health = useEngineHealth(csrf);
   const sound = useBrowserSound(csrf);
   const {observe, resetStream} = sound;
   const [data, setData] = useState<Snapshot | null>(null), [tab, setTab] = useState('Overview');
+  const [receivedAt, setReceivedAt] = useState<number | null>(null);
   const [selectedSymbol, setSelectedSymbol] = useState<Symbol>('SPY');
   const [connected, setConnected] = useState(false), [message, setMessage] = useState(''), [busy, setBusy] = useState(false);
   const [tick, setTick] = useState(Date.now()), [pendingId, setPendingId] = useState<string | null>(null);
@@ -292,11 +296,12 @@ function App() {
   useEffect(() => {
     if (!csrf) return;
     let canceled = false, streamed = false;
-    request('/api/status').then(r => {if (!canceled && !streamed) setData(r);}).catch(e => announce(e.message));
-    const events = new EventSource('/api/events');
+    let previous: Snapshot | null = null;
+    request('/api/status').then(r => {if (!canceled && !streamed) {setData(r); setReceivedAt(performance.now());}}).catch(e => announce(e.message));
+    const events = new EventSource('/api/events?compact=1');
     events.onmessage = event => {
       if (canceled) return;
-      try { const snapshot = JSON.parse(event.data); streamed = true; setData(snapshot); setConnected(true); observe(snapshot); }
+      try { const snapshot = hydrateSnapshot(JSON.parse(event.data), previous); previous = snapshot; streamed = true; setData(snapshot); setReceivedAt(performance.now()); setConnected(true); observe(snapshot); }
       catch { resetStream(); setConnected(false); }
     };
     events.onerror = () => { resetStream(); setConnected(false); };
@@ -319,9 +324,23 @@ function App() {
   }
   if (initializing) return <div className="boot"><Brand/><span>Opening desk…</span></div>;
   if (!csrf) return <Login onLogin={setCsrf}/>;
-  const stale = !data?.heartbeat || tick - new Date(data.heartbeat).getTime() > 10000;
-  const controls = <><button disabled={busy || pendingId != null || (!data?.paused && stale) || (data?.paused && (!data.reconciled || !data.connected || stale))} onClick={() => command(data?.paused ? 'resume' : 'pause')}>
-    {data?.paused ? <Play size={15}/> : <Pause size={15}/>} {data?.paused ? 'Resume bot' : 'Pause entries'}</button>
+  const healthCurrent = health != null && performance.now() - health.receivedAt <= 10000;
+  const engine = healthCurrent ? health.value : null;
+  // Anchor freshness to a small current server response, independent of browser clock skew.
+  const snapshotAge = engine && data ? Date.parse(engine.server_time) + performance.now() - health!.receivedAt
+    - Date.parse(data.server_time) : 0;
+  const updatesDelayed = receivedAt == null || performance.now() - receivedAt > 10000 || snapshotAge > 10000;
+  const stale = !engine || engine.engine_stale || updatesDelayed;
+  const paused = engine?.paused ?? data?.paused ?? true;
+  const engineLabel = !engine ? 'Engine status unknown' : engine.engine_stale ? 'Engine offline'
+    : engine.paused ? 'Bot paused' : !engine.connected ? 'Waiting for data' : 'Bot running';
+  const engineNote = !engine ? 'Cannot confirm engine health. Dashboard details may be out of date.'
+    : engine.error || (engine.engine_stale ? 'Check the engine service. Broker exposure may still exist.'
+    : engine.paused ? engine.pause_reason : !engine.connected ? 'Entries blocked while market data reconnects.'
+    : updatesDelayed ? 'Engine heartbeat current. Dashboard updates are delayed; trade details may be out of date.'
+    : 'Entries enabled. Monitoring exits.');
+  const controls = <><button disabled={busy || pendingId != null || stale || (paused && (!engine?.reconciled || !engine.connected))} onClick={() => command(paused ? 'resume' : 'pause')}>
+    {paused ? <Play size={15}/> : <Pause size={15}/>} {paused ? 'Resume bot' : 'Pause entries'}</button>
     <button className="danger" disabled={busy || pendingId != null} onClick={() => command('flatten')}><Square size={14}/>Flatten & pause</button></>;
   return <div className="app-shell"><a className="skip-link" href="#main">Skip to content</a>
     <header className="masthead"><div className="masthead-inner">
@@ -329,7 +348,7 @@ function App() {
       <nav aria-label="Main navigation">{['Overview', 'Strategy', 'Backtests', 'Experiment', 'Activity'].map(label =>
         <button key={label} aria-current={tab === label ? 'page' : undefined} onClick={() => setTab(label)}>{label}</button>
       )}</nav>
-      <div className="masthead-status"><span className={`connection ${connected && !stale ? '' : 'offline'}`}><i aria-hidden="true"/><span className="connection-text">{connected && !stale ? 'Desk connected' : 'Reconnecting'}</span></span>
+      <div className="masthead-status"><span className={`connection ${connected && !updatesDelayed ? '' : 'offline'}`}><i aria-hidden="true"/><span className="connection-text">{!connected ? 'Reconnecting' : updatesDelayed ? 'Updates delayed' : 'Desk connected'}</span></span>
         <span className="paper-label">Paper trading</span>
         <button className="sign-out" aria-label="Sign out" title="Sign out" onClick={async () => {try {await request('/api/logout', {method: 'POST'}, csrf); setCsrf(null); setData(null);} catch(e) {announce((e as Error).message);}}}><LogOut size={17}/></button>
       </div>
@@ -340,7 +359,7 @@ function App() {
     </div>{tab !== 'Experiment' && <div className="bot-controls">{controls}</div>}</div>
     {message && <div className="toast" role="status"><Activity size={17}/><span>{message}</span><button className="text-button" onClick={() => setMessage('')}>Dismiss</button></div>}
     {!data ? <section className="panel empty-state"><RefreshCw size={24}/><p>Loading engine state…</p></section> : tab === 'Experiment' ? <ShadowExperiment data={data.shadow_experiment} connected={connected}/> : <>
-      <div className={`status-strip ${data.error || stale || !data.connected ? 'attention' : ''}`}><div><span className={`status-dot ${data.paused || stale || !data.connected ? 'idle' : ''}`}/><strong>{stale ? 'Engine offline' : data.paused ? 'Bot paused' : !data.connected ? 'Waiting for data' : 'Bot running'}</strong><span className="status-description">{data.error || (stale ? 'Check the engine service. Broker exposure may still exist.' : data.paused ? data.pause_reason : !data.connected ? 'Entries blocked while market data reconnects.' : 'Entries enabled. Monitoring exits.')}</span></div><span className="small mono">{data.settings.enabled_symbols.join(' / ')} · 0DTE</span></div>
+      <div className={`status-strip ${engine?.error || stale || !engine?.connected ? 'attention' : ''}`}><div><span className={`status-dot ${paused || stale || !engine?.connected ? 'idle' : ''}`}/><strong>{engineLabel}</strong><span className="status-description">{engineNote}</span></div><span className="small mono">{data.settings.enabled_symbols.join(' / ')} · 0DTE</span></div>
       {data.feed_quality !== 'real' && <div className="feed-notice"><CircleHelp size={15}/><span>{data.feed_quality === 'unconfigured' ? 'Market data is not configured.' : 'Development feed · Indicative or limited coverage. Paper results cannot validate scalping performance.'}</span></div>}
       {tab === 'Overview' && !stale && connected && data.alert_status?.status === 'degraded' && <div className="feed-notice"><span>Webhook delivery is degraded.</span><button className="text-button" onClick={() => setTab('Activity')}>View delivery status</button></div>}
       {tab === 'Overview' ? (() => {
