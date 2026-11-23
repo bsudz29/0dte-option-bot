@@ -127,3 +127,25 @@ async def test_worker_publishes_readonly_status_without_live_credentials(tmp_pat
     finally:
         stop.set()
         await task
+
+
+def test_changed_implementation_requires_exact_approved_amendment(protocol):
+    from zero_dte.shadow_models import implementation_hash
+
+    original = protocol.model_copy(update={"implementation_hash": "0"*64})
+    with pytest.raises(ValueError, match="matching approved amendment"):
+        CaptureReplay(original)
+    amendment = {"schema_version": 1, "kind": "shadow_indicator_restore",
+        "protocol_id": original.id, "original_implementation_hash": original.implementation_hash,
+        "repaired_implementation_hash": implementation_hash(), "user_approved": True,
+        "parameters_changed": False, "schedule_changed": False,
+        "approved_at": original.created_at.isoformat()}
+    runner = CaptureReplay(original, amendment=amendment)
+    assert runner.status()["implementation_amendment"] == amendment
+    assert runner.protocol.implementation_hash == "0"*64
+    for key, value in [("protocol_id", "other"), ("repaired_implementation_hash", "f"*64),
+                       ("original_implementation_hash", "f"*64), ("user_approved", False),
+                       ("parameters_changed", True), ("schedule_changed", True),
+                       ("kind", "arbitrary_override")]:
+        with pytest.raises(ValueError, match="matching approved amendment"):
+            CaptureReplay(original, amendment={**amendment, key: value})

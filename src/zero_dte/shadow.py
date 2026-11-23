@@ -1,6 +1,7 @@
 """Paired, observation-time simulation. The only execution adapter is an in-memory ledger."""
 from __future__ import annotations
 
+import json
 from collections import defaultdict
 from dataclasses import dataclass, field
 from datetime import date, datetime, time, timedelta
@@ -183,6 +184,9 @@ class PairedShadowRunner:
                     data = raw if symbol == state.settings.symbol else raw.get("markets", {}).get(symbol, {})
                 if not data or not data.get("bars"):
                     continue
+                # Captured packet payloads are recursively immutable. Each arm needs
+                # its own mutable restoration state for pivot and ATR accumulation.
+                data = json.loads(json.dumps(data, allow_nan=False))
                 indicator = BiasIndicator.restore(engine.state.settings, data)
                 if self.observed_at and indicator.bars[-1].available_at > self.observed_at:
                     raise ValueError("Shadow initializer contains a future candle")

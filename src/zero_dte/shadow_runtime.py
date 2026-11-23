@@ -110,11 +110,25 @@ def read_status(data_dir: Path, now: datetime | None = None) -> dict:
 class CaptureReplay:
     """Normalize process-local capture clocks into one deterministic experiment stream."""
 
-    def __init__(self, protocol: ShadowProtocol):
+    def __init__(self, protocol: ShadowProtocol, *, amendment: dict | None = None):
         from .shadow import PairedShadowRunner
 
-        if protocol.implementation_hash != implementation_hash():
-            raise ValueError("Experiment implementation changed; use the registered version for replay")
+        current_hash = implementation_hash()
+        self.amendment = None
+        if protocol.implementation_hash != current_hash:
+            if not (isinstance(amendment, dict) and amendment.get("schema_version") == 1
+                    and amendment.get("kind") == "shadow_indicator_restore"
+                    and amendment.get("protocol_id") == protocol.id
+                    and amendment.get("original_implementation_hash") == protocol.implementation_hash
+                    and amendment.get("repaired_implementation_hash") == current_hash
+                    and amendment.get("user_approved") is True
+                    and amendment.get("parameters_changed") is False
+                    and amendment.get("schedule_changed") is False):
+                raise ValueError("Experiment implementation changed; a matching approved amendment is required")
+            approved_at = datetime.fromisoformat(amendment["approved_at"])
+            if approved_at.utcoffset() is None:
+                raise ValueError("Amendment approval must have a timezone")
+            self.amendment = dict(amendment)
         self.protocol = protocol
         self.runner = PairedShadowRunner(protocol)
         self.cursor = None
@@ -170,11 +184,19 @@ class CaptureReplay:
         return len(records)
 
     def status(self):
-        return {**self.runner.snapshot(), "protocol_id": self.protocol.id}
+        return {**self.runner.snapshot(), "protocol_id": self.protocol.id,
+                "implementation_amendment": self.amendment}
+
+
+def load_amendment(data_dir: Path) -> dict | None:
+    try:
+        return read_json(data_dir / "shadow" / "implementation-amendment.json", 16384)
+    except FileNotFoundError:
+        return None
 
 
 async def replay(data_dir: Path) -> dict:
-    study = CaptureReplay(load_protocol(data_dir))
+    study = CaptureReplay(load_protocol(data_dir), amendment=load_amendment(data_dir))
     while await study.poll(data_dir):
         pass
     return study.status()
@@ -188,7 +210,7 @@ async def worker(data_dir: Path, stop: asyncio.Event):
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             raise RuntimeError("Another experiment worker owns this study") from None
-        study = CaptureReplay(load_protocol(data_dir))
+        study = CaptureReplay(load_protocol(data_dir), amendment=load_amendment(data_dir))
         last_publish = 0.0
         while not stop.is_set():
             try:

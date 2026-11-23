@@ -255,3 +255,38 @@ def test_aggregate_equity_drawdown_hold_payoff_and_wins():
     assert total.metrics(True) == {"net_pnl": 7, "max_drawdown": 7, "payoff_ratio": 3,
         "win_rate": 50, "average_hold_seconds": 30, "average_peak_giveback": 0,
         "trades": 2, "skipped_opportunities": 0, "busy_qualifying_bars": 0}
+
+
+async def test_frozen_control_seed_restores_independent_mutable_indicator_state(study):
+    import json
+    import math
+
+    from zero_dte.indicator import BiasIndicator
+
+    feed = Feed(study)
+    seed = BiasIndicator(study.baseline)
+    start = feed.start - timedelta(minutes=85)
+    for i in range(80):
+        seed.update(candle(start + timedelta(minutes=i), close=715 + math.sin(i / 3)))
+    raw = json.loads(json.dumps(seed.dump()))
+    expected = BiasIndicator.restore(study.baseline, json.loads(json.dumps(raw)))
+    packet = await feed.emit(-300, "control", {
+        "settings": study.baseline.model_dump(mode="json"), "flat": True,
+        "paused": False, "connected": True, "reconciled": True, "quality": "real",
+        "indicators": {"SPY": raw},
+    })
+    assert isinstance(packet.payload["indicators"]["SPY"]["lows"], tuple)
+    left, right = [arm.engine.indicator_for("SPY") for arm in feed.runner.arms.values()]
+    for name in ("highs", "lows", "tr_seed", "session_highs", "session_lows"):
+        assert isinstance(getattr(left, name), list)
+        assert getattr(left, name) is not getattr(right, name)
+    for i in range(30):
+        bar = candle(feed.start - timedelta(minutes=5) + timedelta(minutes=i),
+                     close=715 + math.sin((80 + i) / 3))
+        expected.update(bar)
+        await feed.emit(-240 + 60*i, "bars", {
+            "symbol": "SPY", "bars": [bar.model_dump(mode="json")], "entries": False,
+        })
+    assert left.dump() == expected.dump()
+    assert right.dump() == expected.dump()
+    assert raw == json.loads(json.dumps(packet.payload["indicators"]["SPY"]))
