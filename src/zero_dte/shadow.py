@@ -170,8 +170,24 @@ class PairedShadowRunner:
         self.config_matches = False
         self.initialized = False
         self.start_flat = False
+        self.timing_amended_dates: set[str] = set()
         if indicators is not None or initial_state is not None:
             self._seed(indicators or {}, initial_state)
+
+    def amend_ranking(self, seconds: float, at: datetime):
+        self.protocol = self.protocol.model_copy(update={"ranking_window_seconds": seconds})
+        day = at.astimezone(ET).date().isoformat()
+        self.timing_amended_dates.add(day)
+        for arm in self.arms.values():
+            prior = arm.coordinator
+            if self.active:
+                for setup in arm.pending + [s for batch in prior.batches.values() for s in batch.setups]:
+                    arm.engine.defer_late_setup(setup, at)
+            arm.pending = []
+            arm.coordinator = MinuteCoordinator(seconds)
+            arm.coordinator.closed = prior.closed
+        if self.active and self.active.day == day:
+            self.active.reasons.add("Entry timing amended during this session; original comparison withheld")
 
     def _seed(self, raw: dict, initial_state: EngineState | dict | None):
         state = initial_state if isinstance(initial_state, EngineState) else EngineState.model_validate(initial_state or {})
@@ -271,6 +287,8 @@ class PairedShadowRunner:
             if session.status == "scheduled" and at >= opened:
                 self.active = session
                 session.status = "active"
+                if day in self.timing_amended_dates:
+                    session.reasons.add("Entry timing amended during this session; original comparison withheld")
                 for key, arm in self.arms.items():
                     arm.open(session, key, self.protocol)
                 self.contracts = {k: [c for c in values if c.expiration >= opened.date()]
@@ -324,6 +342,10 @@ class PairedShadowRunner:
                     self.active.reasons.add("Incomplete candidate quote coverage")
                 arm.pending = batch
                 arm.request_sequence = packet.sequence
+        if arm.coordinator.retry_late:
+            for setup in arm.coordinator.late_setups:
+                engine.defer_late_setup(setup, at)
+        arm.coordinator.late_setups.clear()
         arm.coordinator.late.clear()
         if not arm.pending:
             return
@@ -376,8 +398,10 @@ class PairedShadowRunner:
                     if (market.entry_signal.id != previous_id and not entry_block(idle, at)
                             and aligned and s.day_pnl > -s.settings.daily_loss_limit):
                         engine.score.skips += 1
+                expires = (packet.elapsed + max(0, 30 - (at - bar.available_at).total_seconds())
+                           if arm.coordinator.retry_late else None)
                 arm.coordinator.offer(bar, setup, s.settings_revision,
-                                      packet.payload.get("arrival_elapsed", packet.elapsed))
+                    packet.payload.get("arrival_elapsed", packet.elapsed), expires_at=expires)
 
     def _contracts(self, packet: ShadowPacket):
         symbol = packet.payload["symbol"]
@@ -490,6 +514,7 @@ class PairedShadowRunner:
         held_complete = len(heldout) == 10
         return {
             "schema_version": 1, "run_id": self.protocol.id, "capital_model": "independent_sessions",
+            "effective_ranking_window_seconds": self.protocol.ranking_window_seconds,
             "status": "complete" if closed == 20 else "running" if closed or self.active else "scheduled",
             "last_sequence": self.last_sequence, "observed_at": self.observed_at.isoformat() if self.observed_at else None,
             "sessions_closed": closed, "valid_pairs": len(valid), "sessions": rows,

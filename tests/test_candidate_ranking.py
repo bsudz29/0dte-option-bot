@@ -56,7 +56,7 @@ async def test_conviction_and_spread_rank_independently_of_watchlist(tmp_path, a
 def test_window_uses_actual_arrivals_even_when_polling_observes_them_together(
     at, observed_order, follower_delay, expected
 ):
-    coordinator = MinuteCoordinator()
+    coordinator = MinuteCoordinator(.75)
     setups = {}
     for symbol in observed_order:
         bar = candle(at-timedelta(minutes=1), symbol=symbol)
@@ -69,14 +69,14 @@ def test_window_uses_actual_arrivals_even_when_polling_observes_them_together(
 
 
 def test_first_arrival_starts_bounded_wait_without_all_feeds(at):
-    coordinator = MinuteCoordinator()
+    coordinator = MinuteCoordinator(.75)
     bar = candle(at-timedelta(minutes=1))
     setup = EntrySetup(bar, 'spy', 4, 'long', 1)
     coordinator.offer(bar, setup, 1, 100)
     assert coordinator.ready(100.74, ['SPY','QQQ'], 1) == []
     assert coordinator.ready(100.75, ['SPY','QQQ'], 1) == [[setup]]
     assert coordinator.ready(101, ['SPY','QQQ'], 1) == []
-    coordinator = MinuteCoordinator()
+    coordinator = MinuteCoordinator(.75)
     coordinator.offer(bar, setup, 1, 100)
     assert coordinator.ready(100.1, ['SPY','QQQ'], 2) == []
     assert not coordinator.batches

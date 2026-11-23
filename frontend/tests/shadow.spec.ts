@@ -30,6 +30,10 @@ test('paired trail study shows coverage, frozen rules and held-out results witho
     await seed('collecting');
     await expect(state.getByText('Collecting', {exact:true})).toBeVisible();
     await expect(schedule.locator('details').first()).toContainText('Collecting');
+    await seed('amended');
+    await expect(main.getByRole('note')).toContainText('Ranking now waits up to 10 seconds.');
+    await expect(main.getByRole('note')).toContainText('excluded from paired results');
+    await expect(main.getByRole('note')).toContainText('risk settings and scheduled dates are unchanged');
     await seed('stale');
     await expect(state.getByText('Updates stale', {exact:true})).toBeVisible();
     await seed('incomplete');

@@ -34,7 +34,7 @@ def protocol():
     return ShadowProtocol(id="test-study", created_at=at-timedelta(days=1),
         baseline=Settings(trailing_distance_pct=5, entry_end="09:36", cooldown_minutes=0,
                           require_alignment=False, entry_preset="confirmed_transition"),
-        starting_equity=249.68, session_dates=days)
+        starting_equity=249.68, session_dates=days, ranking_window_seconds=.75)
 
 
 def save_protocol(tmp_path, protocol):

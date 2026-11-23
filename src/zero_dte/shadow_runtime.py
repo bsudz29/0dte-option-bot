@@ -99,6 +99,7 @@ def read_status(data_dir: Path, now: datetime | None = None) -> dict:
         public = {key: status[key] for key in (
             "heartbeat", "capital_model", "sessions_closed", "valid_pairs", "sessions",
             "variants", "current_session", "heldout", "capture_healthy", "replaying",
+            "implementation_amendment", "effective_ranking_window_seconds",
         ) if key in status}
         return {**public, "enabled": True, "status": state, "stale": stale,
                 "protocol": protocol.model_dump(mode="json")}
@@ -115,19 +116,43 @@ class CaptureReplay:
 
         current_hash = implementation_hash()
         self.amendment = None
+        self.timing_effective_at = None
+        self.timing_applied = False
         if protocol.implementation_hash != current_hash:
-            if not (isinstance(amendment, dict) and amendment.get("schema_version") == 1
-                    and amendment.get("kind") == "shadow_indicator_restore"
-                    and amendment.get("protocol_id") == protocol.id
-                    and amendment.get("original_implementation_hash") == protocol.implementation_hash
-                    and amendment.get("repaired_implementation_hash") == current_hash
-                    and amendment.get("user_approved") is True
-                    and amendment.get("parameters_changed") is False
-                    and amendment.get("schedule_changed") is False):
+            common = (isinstance(amendment, dict) and amendment.get("schema_version") == 1
+                and amendment.get("protocol_id") == protocol.id
+                and amendment.get("original_implementation_hash") == protocol.implementation_hash
+                and amendment.get("repaired_implementation_hash") == current_hash
+                and amendment.get("user_approved") is True
+                and amendment.get("schedule_changed") is False)
+            restore = (common and amendment.get("kind") == "shadow_indicator_restore"
+                       and amendment.get("parameters_changed") is False)
+            prior = amendment.get("prior_amendment", {}) if common else {}
+            timing = (common and amendment.get("kind") == "minute_ranking_timing"
+                and amendment.get("parameters_changed") is True
+                and amendment.get("risk_settings_changed") is False
+                and amendment.get("ranking_window_seconds_before") == protocol.ranking_window_seconds
+                and amendment.get("ranking_window_seconds_after") == 10
+                and amendment.get("bar_poll_interval_seconds") == 10
+                and amendment.get("max_setup_age_seconds") == 30
+                and isinstance(prior, dict) and prior.get("kind") == "shadow_indicator_restore"
+                and prior.get("protocol_id") == protocol.id
+                and prior.get("original_implementation_hash") == protocol.implementation_hash
+                and prior.get("user_approved") is True)
+            if not (restore or timing):
                 raise ValueError("Experiment implementation changed; a matching approved amendment is required")
-            approved_at = datetime.fromisoformat(amendment["approved_at"])
-            if approved_at.utcoffset() is None:
-                raise ValueError("Amendment approval must have a timezone")
+            try:
+                approved_at = datetime.fromisoformat(amendment["approved_at"])
+                if approved_at.utcoffset() is None:
+                    raise ValueError
+                if timing:
+                    effective_at = datetime.fromisoformat(amendment["effective_at"])
+                    if (effective_at.utcoffset() is None or effective_at < approved_at
+                            or effective_at < protocol.created_at):
+                        raise ValueError
+                    self.timing_effective_at = effective_at
+            except (KeyError, TypeError, ValueError):
+                raise ValueError("Invalid amendment approval/cutover clock") from None
             self.amendment = dict(amendment)
         self.protocol = protocol
         self.runner = PairedShadowRunner(protocol)
@@ -141,6 +166,9 @@ class CaptureReplay:
         self.last_issue_cursor = None
 
     async def packet(self, kind, payload, at, elapsed):
+        if self.timing_effective_at and not self.timing_applied and at >= self.timing_effective_at:
+            self.runner.amend_ranking(self.amendment["ranking_window_seconds_after"], self.timing_effective_at)
+            self.timing_applied = True
         self.sequence += 1
         frame = ShadowPacket(run_id=self.protocol.id, sequence=self.sequence,
                              observed_at=at, elapsed=elapsed, kind=kind, payload=payload)

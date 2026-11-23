@@ -9,6 +9,7 @@ from pydantic import AwareDatetime, ConfigDict, Field, field_validator
 
 from .models import Model, Settings, Symbol
 from .rules import session_close
+from .timing import RANKING_WINDOW_SECONDS
 
 
 class FrozenSettings(Settings):
@@ -40,7 +41,7 @@ def implementation_hash() -> str:
     root = Path(__file__).parent
     digest = hashlib.sha256()
     names = {"engine.py", "indicator.py", "rules.py", "models.py", "broker.py", "backtest.py",
-             "shadow.py", "shadow_models.py", "shadow_runtime.py", "shadow_live.py", "shadow_capture.py"}
+             "timing.py", "shadow.py", "shadow_models.py", "shadow_runtime.py", "shadow_live.py", "shadow_capture.py"}
     for name in sorted(names):
         digest.update(name.encode())
         digest.update((root / name).read_bytes())
@@ -57,7 +58,7 @@ class ShadowProtocol(Model):
     session_dates: tuple[str, ...] = Field(min_length=20, max_length=20)
     latency_ms: Literal[250] = 250
     slippage: Literal[0] = 0
-    ranking_window_seconds: Literal[0.75] = .75
+    ranking_window_seconds: Literal[0.75, 10.0] = RANKING_WINDOW_SECONDS
     implementation_hash: str = Field(default_factory=implementation_hash, pattern=r"^[a-f0-9]{64}$")
 
     @field_validator("baseline", mode="before")

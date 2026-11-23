@@ -48,6 +48,7 @@ from .rules import (
 )
 from .shadow_live import LiveShadowTap
 from .storage import Store
+from .timing import MAX_SETUP_AGE_SECONDS, RANKING_WINDOW_SECONDS, bar_poll_bucket
 
 log = logging.getLogger(__name__)
 
@@ -85,29 +86,38 @@ class MinuteBatch:
 
 
 class MinuteCoordinator:
-    """Wait at most 750 ms from the first completed bar, using elapsed time."""
+    """Rank available markets together within a bounded observation-time window."""
 
-    def __init__(self, window_seconds: float = .75):
+    def __init__(self, window_seconds: float = RANKING_WINDOW_SECONDS):
         self.window_seconds = window_seconds
         self.batches: dict[datetime, MinuteBatch] = {}
         self.closed: datetime | None = None
         self.late: set[Symbol] = set()
+        self.late_setups: list[EntrySetup] = []
+        self.retry_late = window_seconds != .75
 
-    def offer(self, bar: Bar, setup: EntrySetup | None, revision: int, now: float) -> bool:
+    def offer(self, bar: Bar, setup: EntrySetup | None, revision: int, now: float,
+              *, expires_at: float | None = None) -> bool:
         if self.closed is not None and bar.timestamp <= self.closed:
+            if setup is not None:
+                self.late_setups.append(setup)
             return False
+        deadline = min(now + self.window_seconds, expires_at) if expires_at is not None else now + self.window_seconds
         batch = self.batches.get(bar.timestamp)
         if batch is None or batch.revision != revision:
-            batch = self.batches[bar.timestamp] = MinuteBatch(now + self.window_seconds, revision)
+            batch = self.batches[bar.timestamp] = MinuteBatch(deadline, revision)
         else:
             # Tasks are inspected in watchlist order, not necessarily arrival order.
-            batch.deadline = min(batch.deadline, now + self.window_seconds)
+            batch.deadline = min(batch.deadline, deadline)
             excluded = {s for s, arrival in batch.arrivals.items() if arrival > batch.deadline}
             self.late.update(excluded)
+            self.late_setups.extend(s for s in batch.setups if s.bar.symbol in excluded)
             batch.received -= excluded
             batch.setups = [s for s in batch.setups if s.bar.symbol not in excluded]
         if now > batch.deadline:
             self.late.add(bar.symbol)
+            if setup is not None:
+                self.late_setups.append(setup)
             return False
         if bar.symbol not in batch.received:
             batch.received.add(bar.symbol)
@@ -673,6 +683,15 @@ class Engine:
                 and market.entry_signal is not None and market.entry_signal.id == setup.signal_id
                 and market.entry_signal.attempts < 2)
 
+    def defer_late_setup(self, setup: EntrySetup, at: datetime):
+        """Preserve the attempt budget; reconsider only on a fresh qualifying candle."""
+        if not self.setup_current(setup):
+            return
+        market = self.market(setup.bar.symbol)
+        market.entry_signal.retry_pending = True
+        market.skip_reason = "Ranking deadline missed; waiting for next qualifying candle"
+        self.entry_decision(setup, at, "ranking", "blocked", market.skip_reason)
+
     async def prepare_candidate(self, setup: EntrySetup, at: datetime,
                                 contracts: list[Contract], quotes: dict[str, Quote],
                                 *, quote_loader=None) -> EntryCandidate | None:
@@ -906,6 +925,7 @@ class MarketPoll:
     contracts_task: asyncio.Task | None = None
     live_task: asyncio.Task | None = None
     last_bars: datetime | None = None
+    last_bars_bucket: int | None = None
     bar_arrived_mono: float | None = None
     last_contracts: datetime | None = None
     last_live: datetime | None = None
@@ -995,6 +1015,7 @@ async def _run_engine(store: Store, broker: Broker, provider, stop: asyncio.Even
                     s.error = "Primary feed failed; Alpaca quotes used only for closing management"
             await engine.manage(quotes, now_utc())
             enabled = s.settings.enabled_symbols
+            bar_requests = []
             for symbol in list(polls):
                 if symbol not in enabled:
                     removed = polls.pop(symbol)
@@ -1018,6 +1039,7 @@ async def _run_engine(store: Store, broker: Broker, provider, stop: asyncio.Even
                         await asyncio.gather(poll.bars_task, return_exceptions=True)
                         poll.bars_task = None
                         poll.last_bars = at-timedelta(seconds=10)
+                        poll.last_bars_bucket = None
                         market.market_connected = False
                         market.market_error = "Market-data request timed out; reconnecting"
                         engine.record_diagnostic("market_data_timeout", {
@@ -1076,28 +1098,37 @@ async def _run_engine(store: Store, broker: Broker, provider, stop: asyncio.Even
                                         entries=index == len(completed)-1, defer_entry=True)
                                     if index == len(completed)-1 and market.last_bar is bar:
                                         arrival = poll.bar_arrived_mono
-                                        if not coordinator.offer(bar, setup, s.settings_revision,
-                                                                 arrival if arrival is not None else monotonic()):
-                                            market.skip_reason = "Minute ranking window already closed"
+                                        expires = monotonic() + max(0, MAX_SETUP_AGE_SECONDS -
+                                            (now_utc() - bar.available_at).total_seconds())
+                                        coordinator.offer(bar, setup, s.settings_revision,
+                                            arrival if arrival is not None else monotonic(), expires_at=expires)
                                 await engine.manage({}, now_utc())
                         finally:
                             poll.bars_task = None
+                    bucket = bar_poll_bucket(at.timestamp())
                     if (shutdown_deadline is None and poll.bars_task is None
-                        and (poll.last_bars is None or (at-poll.last_bars).total_seconds() >= 10)):
-                        poll.bar_arrived_mono = None
-                        poll.bars_task = asyncio.create_task(read_bars(poll,
-                            market.last_bar.timestamp if market.last_bar else None, at, kwargs))
-                        poll.revision = s.settings_revision
-                        market.market_data_requested_at = at
-                        poll.last_bars = at
+                        and (poll.last_bars is None or poll.last_bars_bucket != bucket)):
+                        bar_requests.append((symbol, poll, kwargs, bucket))
                 except Exception as error:
                     shadow.emit("gap", {"reason": f"{symbol} market observation unavailable"})
                     market.market_connected = False
                     market.market_error = f"{type(error).__name__}: market data unavailable"
                     log.error("%s data operation failed (%s)", symbol, type(error).__name__)
+            # Launch the due watchlist reads as one batch, after per-market processing.
+            # Slow requests stay independent; existing exposure was managed first.
+            launch_at = now_utc()
+            for symbol, poll, kwargs, bucket in bar_requests:
+                market = engine.market(symbol)
+                poll.bar_arrived_mono = None
+                poll.bars_task = asyncio.create_task(read_bars(poll,
+                    market.last_bar.timestamp if market.last_bar else None, launch_at, kwargs))
+                poll.revision = s.settings_revision
+                market.market_data_requested_at = poll.last_bars = launch_at
+                poll.last_bars_bucket = bar_poll_bucket(launch_at.timestamp())
             s.connected = any(engine.market(symbol).market_connected for symbol in enabled)
-            for symbol in coordinator.late:
-                engine.market(symbol).skip_reason = "Minute ranking window already closed"
+            for setup in coordinator.late_setups:
+                engine.defer_late_setup(setup, now_utc())
+            coordinator.late_setups.clear()
             coordinator.late.clear()
             for setups in coordinator.ready(monotonic(), enabled, s.settings_revision):
                 if setups:

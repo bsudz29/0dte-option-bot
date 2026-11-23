@@ -120,6 +120,9 @@ export type ShadowSnapshot = {
   enabled: boolean; status: string; stale?: boolean; heartbeat?: string | null; protocol?: ShadowProtocol | null;
   sessions_closed?: number; valid_pairs?: number; variants?: ShadowPair; sessions?: ShadowSession[];
   current_session?: ShadowSession | null;
+  effective_ranking_window_seconds?: number;
+  implementation_amendment?: {kind: string; effective_at?: string; approved_at: string;
+    ranking_window_seconds_before?: number; ranking_window_seconds_after?: number; source_commit?: string} | null;
   heldout?: {valid_pairs: number; required_pairs: number; mean_paired_net_pnl: number | null;
     no_worse_max_drawdown: boolean | null};
 };

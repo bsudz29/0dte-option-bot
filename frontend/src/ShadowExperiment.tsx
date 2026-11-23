@@ -122,6 +122,11 @@ export function ShadowExperiment({data, connected}: {data?: ShadowSnapshot; conn
         <p>{statusNotes[status] ?? statusNotes.error}</p></div>
       {data?.heartbeat && <p>Study update <time dateTime={data.heartbeat}>{et.format(new Date(data.heartbeat))}</time></p>}
     </section>
+    {data?.implementation_amendment?.kind === 'minute_ranking_timing' && <p className="panel-note" role="note">
+      Entry timing amended {et.format(new Date(data.implementation_amendment.effective_at!))}.
+      {' '}Ranking now waits up to {data.implementation_amendment.ranking_window_seconds_after} seconds.
+      {' '}The session containing the change is excluded from paired results; risk settings and scheduled dates are unchanged.
+    </p>}
     {protocol && <>
       <section className="panel study-progress" aria-labelledby="study-progress-title"><header className="panel-head">
         <div><h2 id="study-progress-title">Independent paired sessions</h2>

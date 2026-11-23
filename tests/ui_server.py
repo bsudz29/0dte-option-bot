@@ -114,7 +114,7 @@ def shadow(body: dict):
     protocol_file.write_text(protocol.model_dump_json())
     runner = PairedShadowRunner(protocol)
     rows = list(runner.sessions.values())
-    if mode in {"collecting", "stale"}:
+    if mode in {"collecting", "stale", "amended"}:
         rows[0].status = "active"
         runner.active = rows[0]
     if mode == "incomplete":
@@ -134,6 +134,10 @@ def shadow(body: dict):
             rows[-1].reasons.add("Missing closing quote")
     heartbeat = at - timedelta(minutes=5) if mode == "stale" else at
     result = {**runner.snapshot(), "protocol_id": protocol.id, "heartbeat": heartbeat.isoformat()}
+    amendment = {"kind": "minute_ranking_timing", "approved_at": at.isoformat(),
+        "effective_at": at.isoformat(), "ranking_window_seconds_before": .75,
+        "ranking_window_seconds_after": 10} if mode == "amended" else None
+    result["implementation_amendment"] = amendment
     status_file.write_text(json.dumps(result))
     return {"dates": dates}
 

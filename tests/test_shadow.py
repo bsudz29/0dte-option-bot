@@ -24,7 +24,7 @@ def study():
     config = Settings(trailing_distance_pct=5, entry_start="09:35", entry_end="09:36",
                       cooldown_minutes=0, require_alignment=False, entry_preset="confirmed_transition")
     return ShadowProtocol(id="paper-study", baseline=config, created_at=opened-timedelta(days=1),
-                          starting_equity=249.68, session_dates=days)
+                          starting_equity=249.68, session_dates=days, ranking_window_seconds=.75)
 
 
 class Feed:
