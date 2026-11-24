@@ -1,7 +1,7 @@
 import { expect, test } from '@playwright/test';
 
 test('delayed stream preserves charts and shows current engine health; real stale health and failed health stay distinct', async ({page}) => {
-  test.setTimeout(60000);
+  test.setTimeout(90000);
   let healthMode = 'healthy';
   await page.route('**/api/heartbeat', async route => {
     if (healthMode === 'unavailable') return route.fulfill({status:503, json:{detail:'Unavailable'}});
@@ -12,16 +12,17 @@ test('delayed stream preserves charts and shows current engine health; real stal
   });
   await page.addInitScript(() => {
     const Base = window.EventSource;
-    const control = (window as any).connectionProbe = {delayed:false, frames:0, compactFrames:0};
+    const control = (window as any).connectionProbe = {delayed:false, frames:0, compactFrames:0, connections:0, corruptEpoch:0};
     window.EventSource = class extends Base {
       constructor(url: string) {
         super(url);
+        const epoch = ++control.connections;
         let handler: ((event: MessageEvent) => void) | null = null;
         Object.defineProperty(this, 'onmessage', {get:()=>handler, set:next=>{handler=next;}});
         this.addEventListener('message', event => {
           const s=JSON.parse(event.data); control.frames++;
-          if (s.stream_version===1 && s.markets.SPY.bars===undefined) control.compactFrames++;
-          if (control.delayed) {s.server_time=new Date(Date.now()-15000).toISOString();s.heartbeat=s.server_time;}
+          if (s.stream_version>=1 && s.markets.SPY.bars===undefined) control.compactFrames++;
+          if (control.delayed || control.corruptEpoch === epoch) {s.server_time=new Date(Date.now()-15000).toISOString();s.heartbeat=s.server_time;}
           handler?.(new MessageEvent('message',{data:JSON.stringify(s)}));
         });
       }
@@ -50,6 +51,14 @@ test('delayed stream preserves charts and shows current engine health; real stal
   await expect(page.getByRole('group',{name:'Chart overlays'}).getByRole('button',{name:'EMA 9',exact:true})).not.toContainText('—');
   await page.evaluate(()=>(window as any).connectionProbe.delayed=false);
   await expect(header).toHaveText('Desk connected',{timeout:10000});
+  const settingsBefore = (await (await page.request.get('/api/status')).json()).settings;
+  const connectionsBefore=await page.evaluate(()=>(window as any).connectionProbe.connections);
+  await page.evaluate(() => {const c=(window as any).connectionProbe;c.corruptEpoch=c.connections;});
+  await expect(header).toHaveText('Updates delayed',{timeout:10000});
+  await expect.poll(()=>page.evaluate(()=>(window as any).connectionProbe.connections),{timeout:40000}).toBeGreaterThan(connectionsBefore);
+  await expect(header).toHaveText('Desk connected',{timeout:10000});
+  await expect(engine).toHaveText('Bot running');
+  expect((await (await page.request.get('/api/status')).json()).settings).toEqual(settingsBefore);
   // Browser wall-clock skew must not masquerade as an engine outage.
   await page.clock.setSystemTime(new Date(Date.now()+3600000));
   await page.waitForTimeout(2500);

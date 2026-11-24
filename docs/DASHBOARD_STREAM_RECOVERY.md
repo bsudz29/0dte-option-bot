@@ -1,0 +1,11 @@
+# Dashboard stream backlog recovery
+
+On November 24 a fresh page reproduced Updates delayed while the engine heartbeat was current. Compact v1 updates still contained about 190 kB of repeated journals and trade history; observed delivery lag reached roughly 6–8 seconds. This warning was correctly distinguishing delayed page data from engine health, but the previous chart-only optimization did not eliminate the backlog.
+
+New clients opt into journal_delta=1 alongside compact=1. Version 2 sends full journals on each connection initializer, omits unchanged notification/event/trade/command/job lists, and sends complete changed or cleared lists. The client retains only the latest complete bounded state. Market data and operational fields continue to update normally. Version 1 and full REST responses remain compatible for already-open clients.
+
+The browser waits for the complete stream initializer before starting a five-second REST fallback, preventing the normal double history download on page load. If a current independent health response confirms that a connected stream has remained delayed for four seconds, the page closes it and requests a fresh initializer. Recovery is limited to once per 30 seconds. The abandoned connection cannot overwrite the new generation, and cached charts/journals are rebuilt from the new complete frame. A genuinely stale or unavailable engine health channel still has its own warning; no warning threshold is relaxed and no trading command is submitted by recovery.
+
+Validation covers initial/changed/cleared/reconnected journals, the legacy stream, notification deduplication, chart retention, automatic recovery from replayed old frames, independent engine warnings and unchanged settings. Deploy only the API image from the tested GitHub commit. Engine and shadow container identities, strategy fingerprint, settings and study files must remain unchanged. Observe actual fresh-page delivery after deployment. Dashboard changes do not certify the external market feed.
+
+For the Pi deployment, use a versioned API-only image and a local Compose override that changes only api.image. The inherited standard build context remains the repository, so a later normal Compose build uses the current source. Keep engine and shadow on their existing image until scheduled maintenance.

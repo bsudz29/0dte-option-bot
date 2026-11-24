@@ -58,10 +58,10 @@ def can_backtest(store: Store, low_memory: bool) -> tuple[bool, str]:
     return True, "Pi off-hours backtesting available"
 
 
-def compact_snapshot(payload: dict, previous: dict) -> dict:
+def compact_snapshot(payload: dict, previous: dict, journal: dict | None = None) -> dict:
     """Per-connection chart cache; every new stream starts with complete series."""
     result = {k: v for k, v in payload.items() if k not in {"bars", "indicator_points", "markets"}}
-    result["stream_version"] = 1
+    result["stream_version"] = 2 if journal is not None else 1
     result["markets"] = {}
     for symbol, market in payload["markets"].items():
         row = dict(market)
@@ -74,6 +74,14 @@ def compact_snapshot(payload: dict, previous: dict) -> dict:
         result["markets"][symbol] = row
     for symbol in set(previous) - set(payload["markets"]):
         del previous[symbol]
+    if journal is not None:
+        for key in ("notification_events", "activity_events", "trades", "commands", "jobs"):
+            if key not in payload:
+                continue
+            if key in journal and payload[key] == journal[key]:
+                result.pop(key)
+            else:
+                journal[key] = payload[key]
     return result
 
 
@@ -251,7 +259,7 @@ def create_app(directory: str | Path | None = None, *, password: str | None = No
         return {**value, "engine_stale": stale, "server_time": at.isoformat()}
 
     @app.get("/api/events")
-    async def events(request: Request, compact: bool = False, auth=Depends(authenticate)):
+    async def events(request: Request, compact: bool = False, journal_delta: bool = False, auth=Depends(authenticate)):
         nonlocal sse_clients
         if sse_clients >= 8:
             raise HTTPException(429, "Too many dashboard connections")
@@ -260,6 +268,7 @@ def create_app(directory: str | Path | None = None, *, password: str | None = No
             nonlocal sse_clients
             sse_clients += 1
             series_cache = {}
+            journal_cache = {} if journal_delta else None
             try:
                 while not await request.is_disconnected():
                     try:
@@ -269,7 +278,7 @@ def create_app(directory: str | Path | None = None, *, password: str | None = No
                         break
                     payload = await asyncio.to_thread(snapshot)
                     if compact:
-                        payload = compact_snapshot(payload, series_cache)
+                        payload = compact_snapshot(payload, series_cache, journal_cache)
                     yield "data: " + json.dumps(payload, allow_nan=False, separators=(",", ":")) + "\n\n"
                     await asyncio.sleep(2)
             finally:

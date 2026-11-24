@@ -34,7 +34,7 @@ async function installProbe(page: Page) {
         this.addEventListener('message', event => {
           last = event.data;
           const payload = JSON.parse(last);
-          probe.ids = payload.notification_events.map((e: {id: string}) => e.id);
+          if (payload.notification_events) probe.ids = payload.notification_events.map((e: {id: string}) => e.id);
           probe.messages++;
           probe.healthy = !payload.engine_stale;
           if (!held) emit(last);

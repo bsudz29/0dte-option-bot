@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import { Activity, ArrowDownLeft, ArrowUpRight, Check, CircleHelp, Clock3,
   LogOut, Pause, Play, RefreshCw, Square } from 'lucide-react';
@@ -286,6 +286,8 @@ function App() {
   const sound = useBrowserSound(csrf);
   const {observe, resetStream} = sound;
   const [data, setData] = useState<Snapshot | null>(null), [tab, setTab] = useState('Overview');
+  const [streamEpoch, setStreamEpoch] = useState(0);
+  const delayedSince = useRef<number | null>(null), lastResync = useRef(-Infinity);
   const [receivedAt, setReceivedAt] = useState<number | null>(null);
   const [selectedSymbol, setSelectedSymbol] = useState<Symbol>('SPY');
   const [connected, setConnected] = useState(false), [message, setMessage] = useState(''), [busy, setBusy] = useState(false);
@@ -297,8 +299,14 @@ function App() {
     if (!csrf) return;
     let canceled = false, streamed = false;
     let previous: Snapshot | null = null;
-    request('/api/status').then(r => {if (!canceled && !streamed) {setData(r); setReceivedAt(performance.now());}}).catch(e => announce(e.message));
-    const events = new EventSource('/api/events?compact=1');
+    // A complete stream initializer normally wins; avoid downloading the large history twice.
+    const bootstrap = setTimeout(() => {
+      if (!canceled && !streamed) request('/api/status').then(r => {
+        if (!canceled && !streamed) {setData(r); setReceivedAt(performance.now());}
+      }).catch(e => announce(e.message));
+    }, 5000);
+    setConnected(false);
+    const events = new EventSource('/api/events?compact=1&journal_delta=1');
     events.onmessage = event => {
       if (canceled) return;
       try { const snapshot = hydrateSnapshot(JSON.parse(event.data), previous); previous = snapshot; streamed = true; setData(snapshot); setReceivedAt(performance.now()); setConnected(true); observe(snapshot); }
@@ -306,8 +314,8 @@ function App() {
     };
     events.onerror = () => { resetStream(); setConnected(false); };
     events.addEventListener('expired', () => {setCsrf(null); setData(null); events.close();});
-    return () => {canceled = true; resetStream(); events.close();};
-  }, [csrf, announce, observe, resetStream]);
+    return () => {canceled = true; clearTimeout(bootstrap); resetStream(); events.close();};
+  }, [csrf, announce, observe, resetStream, streamEpoch]);
   useEffect(() => {
     if (!pendingId || !data) return;
     const command = data.commands.find(c => c.id === pendingId);
@@ -322,14 +330,26 @@ function App() {
     try {await request('/api/commands', {method: 'POST', body: JSON.stringify({id, kind})}, csrf); setPendingId(id); setMessage(`${kind === 'flatten' ? 'Flatten & pause' : kind} queued — waiting for the engine.`);}
     catch (e) {setMessage((e as Error).message);} finally {setBusy(false);}
   }
-  if (initializing) return <div className="boot"><Brand/><span>Opening desk…</span></div>;
-  if (!csrf) return <Login onLogin={setCsrf}/>;
   const healthCurrent = health != null && performance.now() - health.receivedAt <= 10000;
   const engine = healthCurrent ? health.value : null;
   // Anchor freshness to a small current server response, independent of browser clock skew.
   const snapshotAge = engine && data ? Date.parse(engine.server_time) + performance.now() - health!.receivedAt
     - Date.parse(data.server_time) : 0;
   const updatesDelayed = receivedAt == null || performance.now() - receivedAt > 10000 || snapshotAge > 10000;
+  // Discard a backed-up stream instead of replaying old frames indefinitely.
+  // Keep the independent health channel and all trading state outside this recovery.
+  useEffect(() => {
+    const now = performance.now();
+    if (!csrf || !healthCurrent || !connected || !updatesDelayed) {delayedSince.current = null; return;}
+    if (delayedSince.current == null) delayedSince.current = now;
+    if (now - delayedSince.current >= 4000 && now - lastResync.current >= 30000) {
+      lastResync.current = now;
+      delayedSince.current = null;
+      setStreamEpoch(epoch => epoch + 1);
+    }
+  }, [csrf, healthCurrent, connected, updatesDelayed, tick, streamEpoch]);
+  if (initializing) return <div className="boot"><Brand/><span>Opening desk…</span></div>;
+  if (!csrf) return <Login onLogin={setCsrf}/>;
   const stale = !engine || engine.engine_stale || updatesDelayed;
   const paused = engine?.paused ?? data?.paused ?? true;
   const engineLabel = !engine ? 'Engine status unknown' : engine.engine_stale ? 'Engine offline'
