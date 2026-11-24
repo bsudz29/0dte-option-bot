@@ -13,7 +13,7 @@ import uuid
 from datetime import date, datetime, timedelta
 from pathlib import Path
 
-from .feed_recovery import RECOVERY_POLICY
+from .feed_recovery import EXIT_QUOTE_POLICY, RECOVERY_POLICY
 from .models import now_utc
 from .rules import ET, session_close
 from .shadow_capture import read_new
@@ -101,7 +101,7 @@ def read_status(data_dir: Path, now: datetime | None = None) -> dict:
         public = {key: status[key] for key in (
             "heartbeat", "capital_model", "sessions_closed", "valid_pairs", "sessions",
             "variants", "current_session", "heldout", "capture_healthy", "replaying",
-            "implementation_amendment", "effective_ranking_window_seconds",
+            "implementation_amendment", "effective_ranking_window_seconds", "observed_at", "last_sequence", "capture",
         ) if key in status}
         return {**public, "enabled": True, "status": state, "stale": stale,
                 "protocol": protocol.model_dump(mode="json")}
@@ -121,8 +121,44 @@ class CaptureReplay:
         self.timing_effective_at = None
         self.timing_applied = False
         self.ranking_after = None
+        self.quote_policy_effective_at = None
+        self.quote_policy_applied = False
         recorded_amendment = amendment
         validation_hash = current_hash
+        if isinstance(amendment, dict) and amendment.get("kind") == "exit_quote_quality":
+            prior = amendment.get("prior_amendment", {})
+            baseline_hash = hashlib.sha256(json.dumps(protocol.baseline.model_dump(mode="json"),
+                sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+            approved = (amendment.get("schema_version") == 1
+                and amendment.get("protocol_id") == protocol.id
+                and amendment.get("original_implementation_hash") == protocol.implementation_hash
+                and amendment.get("repaired_implementation_hash") == current_hash
+                and amendment.get("user_approved") is True
+                and amendment.get("parameters_changed") is False
+                and amendment.get("risk_settings_changed") is False
+                and amendment.get("schedule_changed") is False
+                and amendment.get("flat_confirmed") is True
+                and amendment.get("entries_paused") is True
+                and amendment.get("broker_flat_verified") is True
+                and amendment.get("exit_quote_policy") == EXIT_QUOTE_POLICY
+                and amendment.get("baseline_sha256") == baseline_hash
+                and isinstance(prior, dict) and prior.get("kind") == "feed_capture_recovery"
+                and amendment.get("previous_implementation_hash") == prior.get("repaired_implementation_hash"))
+            if not approved:
+                raise ValueError("Experiment implementation changed; a matching approved amendment is required")
+            try:
+                approval = datetime.fromisoformat(amendment["approved_at"])
+                effective = datetime.fromisoformat(amendment["effective_at"])
+                previous_effective = datetime.fromisoformat(prior["effective_at"])
+                if (approval.utcoffset() is None or effective.utcoffset() is None
+                        or previous_effective.utcoffset() is None or effective < approval
+                        or approval < previous_effective or approval < protocol.created_at):
+                    raise ValueError
+            except (KeyError, ValueError, TypeError):
+                raise ValueError("Invalid quote-policy approval/cutover clock") from None
+            self.quote_policy_effective_at = effective
+            validation_hash = amendment["previous_implementation_hash"]
+            amendment = prior
         if isinstance(amendment, dict) and amendment.get("kind") == "feed_capture_recovery":
             prior = amendment.get("prior_amendment", {})
             previous_hash = amendment.get("previous_implementation_hash")
@@ -131,7 +167,7 @@ class CaptureReplay:
             approved = (amendment.get("schema_version") == 1
                 and amendment.get("protocol_id") == protocol.id
                 and amendment.get("original_implementation_hash") == protocol.implementation_hash
-                and amendment.get("repaired_implementation_hash") == current_hash
+                and amendment.get("repaired_implementation_hash") == validation_hash
                 and amendment.get("user_approved") is True
                 and amendment.get("parameters_changed") is False
                 and amendment.get("risk_settings_changed") is False
@@ -208,6 +244,9 @@ class CaptureReplay:
         self.last_issue_cursor = None
 
     async def packet(self, kind, payload, at, elapsed):
+        if self.quote_policy_effective_at and not self.quote_policy_applied and at >= self.quote_policy_effective_at:
+            self.runner.amend_exit_quotes(self.quote_policy_effective_at)
+            self.quote_policy_applied = True
         if self.timing_effective_at and not self.timing_applied and at >= self.timing_effective_at:
             self.runner.amend_ranking(self.ranking_after, self.timing_effective_at)
             self.timing_applied = True
@@ -303,7 +342,10 @@ async def worker(data_dir: Path, stop: asyncio.Event):
                     except (OSError, ValueError, KeyError, TypeError):
                         healthy = False
                     status = {**study.status(), "heartbeat": at.isoformat(),
-                              "capture_healthy": healthy, "replaying": bool(count) and not current}
+                              "capture_healthy": healthy, "replaying": bool(count) and not current,
+                              "capture": {key: health.get(key) for key in (
+                                  "updated_at", "queued", "dropped", "failed", "storage_full", "closed")}
+                                  if healthy else None}
                     await asyncio.to_thread(atomic_json, root / "status.json", status)
                     await asyncio.to_thread(atomic_json, root / "demand.json", demand)
                     last_publish = clock

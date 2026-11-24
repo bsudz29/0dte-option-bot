@@ -9,6 +9,7 @@ from datetime import date, datetime, time, timedelta
 from .backtest import ReplayStore
 from .broker import ReplayBroker
 from .engine import Engine, EntrySetup, MinuteCoordinator
+from .feed_recovery import EXIT_QUOTE_POLICY
 from .indicator import BiasIndicator
 from .models import Bar, Contract, EngineState, Quote, money
 from .rules import (
@@ -92,8 +93,15 @@ class Session:
     scores: dict[str, Score] = field(default_factory=lambda: {arm: Score() for arm in ARMS})
     minutes: dict[str, set[datetime]] = field(default_factory=lambda: defaultdict(set))
 
+    expected_minutes: int = 0
+    enabled_symbols: tuple[str, ...] = ()
+    closed_coverage: dict[str, int] | None = None
+
     def row(self):
-        return {"date": self.day, "phase": self.phase, "status": self.status,
+        coverage = self.closed_coverage if self.closed_coverage is not None else {
+            symbol: len(self.minutes[symbol]) for symbol in self.enabled_symbols}
+        return {"coverage": {"expected_per_symbol": self.expected_minutes,
+                             "timely_candles": coverage}, "date": self.day, "phase": self.phase, "status": self.status,
                 "reasons": sorted(self.reasons),
                 "variants": {arm: score.metrics(self.status == "valid") for arm, score in self.scores.items()}}
 
@@ -155,6 +163,10 @@ class PairedShadowRunner:
         self.arms = {key: Arm(self.protocol, key) for key in ARMS}
         self.sessions = {day: Session(day, "initial" if i < 10 else "heldout")
                          for i, day in enumerate(protocol.session_dates)}
+        for session in self.sessions.values():
+            start, end, _ = session_times(datetime.fromisoformat(session.day).replace(tzinfo=ET), protocol.baseline)
+            session.expected_minutes = int((end - start).total_seconds() // 60)
+            session.enabled_symbols = tuple(protocol.baseline.enabled_symbols)
         self.active: Session | None = None
         self.contracts: dict[str, list[Contract]] = {}
         self.contract_dates: dict[str, str] = {}
@@ -171,6 +183,9 @@ class PairedShadowRunner:
         self.initialized = False
         self.start_flat = False
         self.timing_amended_dates: set[str] = set()
+        self.exit_quote_policy_active = False
+        self.exit_quote_amended_dates: set[str] = set()
+        self.pending_future_quotes: dict[str, tuple[Quote, int]] = {}
         if indicators is not None or initial_state is not None:
             self._seed(indicators or {}, initial_state)
 
@@ -188,6 +203,13 @@ class PairedShadowRunner:
             arm.coordinator.closed = prior.closed
         if self.active and self.active.day == day:
             self.active.reasons.add("Entry timing amended during this session; original comparison withheld")
+
+    def amend_exit_quotes(self, at: datetime):
+        self.exit_quote_policy_active = True
+        day = at.astimezone(ET).date().isoformat()
+        self.exit_quote_amended_dates.add(day)
+        if self.active and self.active.day == day:
+            self.active.reasons.add("Exit quote policy amended during this session; comparison withheld")
 
     def _seed(self, raw: dict, initial_state: EngineState | dict | None):
         state = initial_state if isinstance(initial_state, EngineState) else EngineState.model_validate(initial_state or {})
@@ -270,6 +292,8 @@ class PairedShadowRunner:
                 if arm.pending or any(b.setups for b in arm.coordinator.batches.values()):
                     session.reasons.add("Incomplete candidate quote coverage")
                 arm.pending.clear()
+        session.closed_coverage = {symbol: len(session.minutes[symbol])
+                                   for symbol in session.enabled_symbols}
         session.status = "incomplete" if session.reasons else "valid"
         session.minutes.clear()
         self.active = None
@@ -287,6 +311,11 @@ class PairedShadowRunner:
             if session.status == "scheduled" and at >= opened:
                 self.active = session
                 session.status = "active"
+                start, end, _ = self._window(opened)
+                session.expected_minutes = int((end - start).total_seconds() // 60)
+                session.enabled_symbols = tuple(self.protocol.baseline.enabled_symbols)
+                if day in self.exit_quote_amended_dates:
+                    session.reasons.add("Exit quote policy amended during this session; comparison withheld")
                 if day in self.timing_amended_dates:
                     session.reasons.add("Entry timing amended during this session; original comparison withheld")
                 for key, arm in self.arms.items():
@@ -295,6 +324,7 @@ class PairedShadowRunner:
                                   for k, values in self.contracts.items()}
                 self.quotes.clear()
                 self.quote_sequence.clear()
+                self.pending_future_quotes.clear()
 
     def _eligible(self, arm: Arm, setup: EntrySetup, at: datetime):
         return eligible_contracts(self.contracts.get(setup.bar.symbol, []), direction=setup.direction,
@@ -424,15 +454,38 @@ class PairedShadowRunner:
             q = Quote.model_validate(raw)
             if q.symbol != symbol:
                 raise ValueError("Shadow quote symbol disagrees with its observation")
-            # Out-of-order market updates cannot replace a newer book. A future-stamped
-            # observation is unusable even after the wall clock later catches up to it.
-            if q.timestamp > packet.observed_at or (
-                symbol in self.quotes and q.timestamp < self.quotes[symbol].timestamp
-            ):
+            # Never replace a newer book with an older update. Historical policy
+            # discards future observations; the amended policy defers bounded real
+            # observations until their original source time, without early use.
+            if q.timestamp > packet.observed_at:
+                ahead = (q.timestamp - packet.observed_at).total_seconds()
+                if (self.exit_quote_policy_active and q.quality == "real"
+                        and ahead <= EXIT_QUOTE_POLICY["real_quote_future_wait_seconds"]
+                        and (symbol not in self.pending_future_quotes
+                             or q.timestamp >= self.pending_future_quotes[symbol][0].timestamp)):
+                    self.pending_future_quotes[symbol] = (q, packet.sequence)
+                continue
+            if symbol in self.quotes and q.timestamp < self.quotes[symbol].timestamp:
                 continue
             self.quotes[symbol] = updates[symbol] = q
             self.quote_sequence[symbol] = packet.sequence
         return updates
+
+    def _promote_quotes(self, at: datetime) -> dict[str, Quote]:
+        updates = {}
+        for symbol, (quote, sequence) in list(self.pending_future_quotes.items()):
+            if quote.timestamp <= at:
+                del self.pending_future_quotes[symbol]
+                if symbol not in self.quotes or quote.timestamp >= self.quotes[symbol].timestamp:
+                    self.quotes[symbol] = updates[symbol] = quote
+                    self.quote_sequence[symbol] = sequence
+        return updates
+
+    def _held_quote_coverage(self, at: datetime):
+        if self.active:
+            for symbol in self.held_contracts():
+                if not self._real_book(self.quotes.get(symbol), at):
+                    self.active.reasons.add("Held contract or working order lacked a fresh executable quote")
 
     async def _manage(self, arm: Arm, packet: ShadowPacket, updates: dict[str, Quote]):
         at = packet.observed_at
@@ -474,23 +527,24 @@ class PairedShadowRunner:
                 self.active.reasons.add("Recorder sequence or elapsed clock gap")
             if packet.kind == "gap":
                 self.active.reasons.add("Recorder gap: " + str(packet.payload.get("reason", "missing observations"))[:160])
-            for symbol in self.held_contracts():
-                if not self._real_book(self.quotes.get(symbol), at):
-                    self.active.reasons.add("Held contract or working order lacked a fresh executable quote")
+            if not self.exit_quote_policy_active:
+                self._held_quote_coverage(at)
         if packet.kind == "control":
             self._control(packet.payload)
         if self.active:
             window = self._window(at)
             if window[0] <= at < window[1] or self.held_contracts():
                 self._controls_for_session()
-        updates = {}
+        updates = self._promote_quotes(at)
         if packet.kind == "contracts":
             self._contracts(packet)
         elif packet.kind == "quotes":
-            updates = self._quotes(packet)
+            updates.update(self._quotes(packet))
         elif packet.kind == "bars":
             await self._bars(packet)
         if self.active:
+            if self.exit_quote_policy_active:
+                self._held_quote_coverage(at)
             for arm in self.arms.values():
                 await self._manage(arm, packet, updates)
                 await self._rank(arm, packet)

@@ -176,7 +176,7 @@ function TradeTable({data}: {data: Snapshot}) {
         <td className="journal-number journal-pnl"><span className="mobile-column" aria-hidden="true">Net P&L</span>
           <strong className={trade.pnl < 0 ? 'negative' : trade.pnl > 0 ? 'positive' : undefined}>{trade.pnl > 0 ? '+' : ''}{dollars(trade.pnl)}</strong>
         </td>
-        <td className="journal-reason"><span className="mobile-column" aria-hidden="true">Close reason</span>{trade.reason}</td>
+        <td className="journal-reason"><span className="mobile-column" aria-hidden="true">Close reason</span>{trade.reason}{trade.exit_quote && <span className="table-sub">Exit data: {trade.exit_quote.source || 'Source not recorded'} · {trade.exit_quote.quality}</span>}</td>
       </tr>)}</tbody>
     </table></div> : <div className="record-empty"><strong>No closed trades yet</strong><p>Trades appear here after the broker confirms the exit fill.</p></div>}
   </section>;

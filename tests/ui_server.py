@@ -114,7 +114,7 @@ def shadow(body: dict):
     protocol_file.write_text(protocol.model_dump_json())
     runner = PairedShadowRunner(protocol)
     rows = list(runner.sessions.values())
-    if mode in {"collecting", "stale", "amended", "recovery"}:
+    if mode in {"collecting", "stale", "amended", "recovery", "quote_recovery"}:
         rows[0].status = "active"
         runner.active = rows[0]
     if mode == "incomplete":
@@ -136,10 +136,23 @@ def shadow(body: dict):
     result = {**runner.snapshot(), "protocol_id": protocol.id, "heartbeat": heartbeat.isoformat()}
     amendment = {"kind": "minute_ranking_timing", "approved_at": at.isoformat(),
         "effective_at": at.isoformat(), "ranking_window_seconds_before": .75,
-        "ranking_window_seconds_after": 10} if mode in {"amended", "recovery"} else None
-    if mode == "recovery":
+        "ranking_window_seconds_after": 10} if mode in {"amended", "recovery", "quote_recovery"} else None
+    if mode in {"recovery", "quote_recovery"}:
         amendment = {"kind":"feed_capture_recovery", "approved_at":at.isoformat(),
             "effective_at":at.isoformat(), "prior_amendment":amendment}
+    if mode == "quote_recovery":
+        amendment = {"kind": "exit_quote_quality", "approved_at": at.isoformat(),
+            "effective_at": at.isoformat(), "prior_amendment": amendment}
+        result["capture_healthy"] = True
+        result["observed_at"] = at.isoformat()
+        result["capture"] = {"updated_at": at.isoformat(), "queued": 0, "dropped": 0,
+            "failed": 0, "storage_full": False, "closed": False}
+        row = result["sessions"][0]
+        row["reasons"] = ["Primary feed gap earlier in this session"]
+        row["coverage"] = {"expected_per_symbol": 355, "timely_candles": {"SPY": 198, "QQQ": 197}}
+        row["variants"]["5"]["trades"] = 12
+        row["variants"]["8"]["trades"] = 10
+        result["current_session"] = row
     result["implementation_amendment"] = amendment
     status_file.write_text(json.dumps(result))
     return {"dates": dates}

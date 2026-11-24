@@ -78,7 +78,7 @@ async def engine_service():
         return
     broker = AlpacaPaperBroker(key, secret)
     provider = provider_from_env(directory())
-    fallback = AlpacaData(key, secret, option_feed=os.getenv("ALPACA_OPTION_FEED", "indicative"))
+    fallback = AlpacaData(key, secret, option_feed="opra")
     try:
         async with WebhookAlerts.from_env() as alerts:
             await run_engine(store, broker, provider, stop, fallback=fallback, alerts=alerts,

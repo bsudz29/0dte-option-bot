@@ -131,7 +131,8 @@ class AlpacaData:
             for symbol, q in response.json().get("quotes", {}).items():
                 result[symbol] = Quote(symbol=symbol, timestamp=q["t"], bid=q["bp"], ask=q["ap"],
                                        bid_size=q["bs"], ask_size=q["as"],
-                                       quality="real" if self.option_feed == "opra" else "indicative")
+                                       quality="real" if self.option_feed == "opra" else "indicative",
+                                       source="Alpaca OPRA" if self.option_feed == "opra" else "Alpaca indicative")
         return result
 
 
@@ -482,7 +483,7 @@ class RobinhoodData:
                 symbol = ids[q["instrument_id"]]
                 result[symbol] = Quote(symbol=symbol, timestamp=q["updated_at"], bid=q["bid_price"],
                                        ask=q["ask_price"], bid_size=q["bid_size"],
-                                       ask_size=q["ask_size"], quality="real")
+                                       ask_size=q["ask_size"], quality="real", source=self.name)
         return result
 
 

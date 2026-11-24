@@ -62,7 +62,9 @@ export type EntryResearch = {
 export type EntryAlignment = {status: 'aligned' | 'conflict' | 'warming_up' | 'no_bias';
   direction: 'long' | 'short' | 'flat'; checks: Record<string, boolean>; reasons: string[]};
 export type Trade = {id: string; symbol: string; kind: string; entry_time: string; exit_time: string;
-  entry_price: number; exit_price: number; pnl: number; reason: string};
+  entry_price: number; exit_price: number; pnl: number; reason: string;
+  entry_quote?: {source?: string | null; quality: string; timestamp: string} | null;
+  exit_quote?: {source?: string | null; quality: string; timestamp: string} | null};
 export type Command = {id: string; kind: string; status: string; result: string | null; created_at: string};
 export type ContractSample = {
   symbol: string; strike: number; bid: number | null; ask: number | null;
@@ -111,6 +113,7 @@ export type ShadowPair = Partial<Record<'5' | '8', ShadowMetrics>>;
 export type ShadowSession = {
   date: string; phase: 'initial' | 'heldout'; status: 'scheduled' | 'active' | 'valid' | 'incomplete';
   reasons: string[]; variants: ShadowPair;
+  coverage?: {expected_per_symbol: number; timely_candles: Record<string, number>};
 };
 export type ShadowProtocol = {
   id: string; created_at: string; starting_equity: number; baseline: Settings;
@@ -125,6 +128,8 @@ export type ShadowSnapshot = {
   enabled: boolean; status: string; stale?: boolean; heartbeat?: string | null; protocol?: ShadowProtocol | null;
   sessions_closed?: number; valid_pairs?: number; variants?: ShadowPair; sessions?: ShadowSession[];
   current_session?: ShadowSession | null;
+  observed_at?: string | null; last_sequence?: number; capture_healthy?: boolean; replaying?: boolean;
+  capture?: {updated_at: string; queued: number; dropped: number; failed: number; storage_full: boolean; closed: boolean} | null;
   effective_ranking_window_seconds?: number;
   implementation_amendment?: ImplementationAmendment | null;
   heldout?: {valid_pairs: number; required_pairs: number; mean_paired_net_pnl: number | null;

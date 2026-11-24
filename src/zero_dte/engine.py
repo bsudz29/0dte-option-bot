@@ -343,6 +343,7 @@ class Engine:
                 observed.reason, observed.signal_id = s.order.reason, s.order.signal_id
                 observed.entry_spot = s.order.entry_spot
                 observed.entry_research = s.order.entry_research
+                observed.execution_quote = s.order.execution_quote
                 s.order = observed
                 self.apply_order(observed)
             elif s.order.status == "intent":
@@ -379,6 +380,7 @@ class Engine:
                     if s.order_contract is None:
                         raise RuntimeError("Entry fill lacks persisted contract metadata")
                     s.position = Position(
+                        entry_quote=order.execution_quote,
                         contract=s.order_contract, entry_price=order.filled_price,
                         entry_time=order.updated_at, entry_fee=s.settings.estimated_fee_per_side,
                         settings=s.settings.model_copy(deep=True), config_version=s.config_version,
@@ -411,6 +413,8 @@ class Engine:
                     "pnl": pnl, "fees": money(p.entry_fee + fee), "reason": order.reason,
                     "config_version": p.config_version, "settings": p.settings.model_dump(),
                     "provider": s.provider, "feed_quality": s.feed_quality,
+                    "entry_quote": p.entry_quote.model_dump(mode="json") if p.entry_quote else None,
+                    "exit_quote": order.execution_quote.model_dump(mode="json") if order.execution_quote else None,
                     "entry_research": p.entry_research.model_dump(mode="json") if p.entry_research else None,
                 }
                 s.position, s.order, s.order_contract = None, None, None
@@ -450,6 +454,7 @@ class Engine:
             result.reason, result.signal_id = order.reason, order.signal_id
             result.entry_spot = order.entry_spot
             result.entry_research = order.entry_research
+            result.execution_quote = order.execution_quote
             s.order = result
             self.apply_order(result)
         except httpx.HTTPStatusError as error:
@@ -462,6 +467,7 @@ class Engine:
                 found.reason, found.signal_id = order.reason, order.signal_id
                 found.entry_spot = order.entry_spot
                 found.entry_research = order.entry_research
+                found.execution_quote = order.execution_quote
                 s.order = found
                 self.apply_order(found)
             elif (400 <= error.response.status_code < 500
@@ -480,7 +486,7 @@ class Engine:
 
     async def place(self, contract: Contract, side: str, price: float, at: datetime, reason: str,
                     *, signal_id: str | None = None, entry_spot: float | None = None,
-                    entry_research: EntryResearch | None = None):
+                    entry_research: EntryResearch | None = None, execution_quote: Quote | None = None):
         s = self.state
         if s.order:
             raise RuntimeError("Cannot place another order while an order is unresolved")
@@ -492,6 +498,7 @@ class Engine:
             signal.retry_pending = False
         s.order = Order(
             signal_id=signal_id, entry_spot=entry_spot, entry_research=entry_research,
+            execution_quote=execution_quote,
             client_id=f"zdt-{uuid.uuid4().hex[:28]}", symbol=contract.symbol, side=side,
             limit_price=tick_price(price, contract.tick, buy=side == "buy"),
             created_at=at, updated_at=at, reason=reason,
@@ -513,6 +520,7 @@ class Engine:
         order.reason, order.signal_id = s.order.reason, s.order.signal_id
         order.entry_spot = s.order.entry_spot
         order.entry_research = s.order.entry_research
+        order.execution_quote = s.order.execution_quote
         s.order = order
         self.apply_order(order)
         if not s.order:
@@ -874,7 +882,7 @@ class Engine:
             await self.place(contract, "buy", quote.ask, at,
                              f"{s.settings.entry_preset}: {setup.direction}",
                              signal_id=setup.signal_id, entry_spot=bar.close,
-                             entry_research=candidate.research)
+                             entry_research=candidate.research, execution_quote=quote)
         except Exception:
             self.entry_decision(setup, now_utc() if live else at, "submission", "unavailable",
                                 "Order submission requires reconciliation", contract.symbol)
@@ -888,6 +896,10 @@ class Engine:
         await self.poll_order(at)
         p = s.position
         quote = quotes.get(p.contract.symbol) if p else None
+        if quote and quote.quality != "real" and not self.allow_indicative:
+            # Defense in depth: indicative books cannot mark real-feed positions,
+            # arm trailing stops, consume loss budget, or price closing orders.
+            quote = None
         if p and quote and quote.valid and quote.fresh(at, p.settings.quote_max_age_seconds):
             p.last_bid, p.last_quote_at = quote.bid, quote.timestamp
         limit = p.settings.daily_loss_limit if p else s.settings.daily_loss_limit
@@ -910,7 +922,7 @@ class Engine:
                     s.error = f"{reason}: awaiting fresh executable bid; position remains open"
                 else:
                     limit_price = buffered_exit_limit(quote.bid, p.contract.tick, p.settings.exit_buffer_cents)
-                    await self.place(p.contract, "sell", limit_price, at, reason)
+                    await self.place(p.contract, "sell", limit_price, at, reason, execution_quote=quote)
         if not s.position and not s.order:
             if s.flatten_requested:
                 s.flatten_requested = False

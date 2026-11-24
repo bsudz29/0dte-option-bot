@@ -83,6 +83,10 @@ function Session({row}: {row: ShadowSession}) {
   const date = sessionDay(row.date);
   return <details className="study-session"><summary><span>{date}</span>
     <span className={'study-state state-' + row.status}>{sessionStates[row.status]}</span></summary>
+    {row.status !== 'scheduled' && <p>Recorded simulation trades · 5%: {row.variants['5']?.trades ?? 0} · 8%: {row.variants['8']?.trades ?? 0}</p>}
+    {row.coverage && row.status !== 'scheduled' && <dl className="study-coverage" aria-label={'Candle coverage for ' + date}>
+      {Object.entries(row.coverage.timely_candles).map(([symbol, count]) => <div key={symbol}><dt>{symbol} timely decision candles</dt><dd>{count} / {row.coverage!.expected_per_symbol}</dd></div>)}
+    </dl>}
     {row.reasons.length > 0 && <ul className="study-reasons">{row.reasons.map(reason => <li key={reason}>{reason}</li>)}</ul>}
     {row.status === 'valid'
       ? <Comparison pair={row.variants} name={'Paired results for ' + date}/>
@@ -107,8 +111,12 @@ function Heldout({value, finished}: {value: ShadowSnapshot['heldout']; finished:
 export function ShadowExperiment({data, connected}: {data?: ShadowSnapshot; connected: boolean}) {
   const protocol = data?.protocol;
   const amendment = data?.implementation_amendment;
-  const timing = amendment?.kind === 'minute_ranking_timing' ? amendment
-    : amendment?.prior_amendment?.kind === 'minute_ranking_timing' ? amendment.prior_amendment : null;
+  const amendments = [];
+  for (let item = amendment; item && amendments.length < 8; item = item.prior_amendment) amendments.push(item);
+  const timing = amendments.find(item => item.kind === 'minute_ranking_timing');
+  const recovery = amendments.find(item => item.kind === 'feed_capture_recovery');
+  const quotePolicy = amendments.find(item => item.kind === 'exit_quote_quality');
+  const recorderCurrent = data?.capture_healthy === true && !data.stale && connected && !data.replaying;
   const status = !data ? 'error' : !data.enabled ? 'disabled'
     : data.status === 'completed' || data.status === 'error' ? data.status
     : data.stale || !connected ? 'stale' : data.status;
@@ -125,13 +133,23 @@ export function ShadowExperiment({data, connected}: {data?: ShadowSnapshot; conn
         <p>{statusNotes[status] ?? statusNotes.error}</p></div>
       {data?.heartbeat && <p>Study update <time dateTime={data.heartbeat}>{et.format(new Date(data.heartbeat))}</time></p>}
     </section>
+    {data?.enabled && <section className="panel study-recorder" aria-label="Daily recording status">
+      <header className="panel-head"><h2>Daily recording</h2><strong className={'study-state state-' + (recorderCurrent ? 'valid' : 'incomplete')}>
+        {recorderCurrent ? 'Recorder current' : data.replaying ? 'Catching up' : 'Recorder unavailable'}</strong></header>
+      <p>Recorder health is separate from session eligibility. Logged days with gaps remain visible; their comparison P&L stays withheld.</p>
+      {data.observed_at && <p>Captured through <time dateTime={data.observed_at}>{et.format(new Date(data.observed_at))}</time></p>}
+      {data.capture && <p>Queue {data.capture.queued} · Dropped {data.capture.dropped} · Write failures {data.capture.failed}</p>}
+    </section>}
+    {quotePolicy && <p className="panel-note" role="note">Exit quote policy amended {et.format(new Date(quotePolicy.effective_at!))}.
+      {' '}Real quotes are deferred until their source time; indicative fallback quotes cannot drive exits.
+      {' '}The changed session remains excluded; earlier logs and scheduled dates are preserved.</p>}
     {timing && <p className="panel-note" role="note">
       Entry timing amended {et.format(new Date(timing.effective_at!))}.
       {' '}Ranking now waits up to {timing.ranking_window_seconds_after} seconds.
       {' '}The session containing the change is excluded from paired results; risk settings and scheduled dates are unchanged.
     </p>}
-    {amendment?.kind === 'feed_capture_recovery' && <p className="panel-note" role="note">
-      Feed and recording recovery amended {et.format(new Date(amendment.effective_at!))}.
+    {recovery && <p className="panel-note" role="note">
+      Feed and recording recovery amended {et.format(new Date(recovery.effective_at!))}.
       {' '}Trading settings and scheduled dates are unchanged. Earlier incomplete sessions remain excluded.
     </p>}
     {protocol && <>

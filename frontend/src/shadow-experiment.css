@@ -58,3 +58,8 @@
   .study-session-groups { grid-template-columns: minmax(0, 1fr); }
   .study-comparison tr > * { padding: 7px 9px; font-size: 12px; }
 }
+
+.study-recorder > p { padding: 0 var(--panel-pad) 12px; color: var(--muted); }
+.study-coverage { margin: 4px 0 12px; }
+.study-coverage div { display: flex; justify-content: space-between; gap: 12px; font-size: 12px; padding: 4px 0; }
+.study-coverage dd { margin: 0; font-variant-numeric: tabular-nums; }

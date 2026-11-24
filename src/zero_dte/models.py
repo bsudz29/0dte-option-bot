@@ -151,6 +151,7 @@ class Quote(Model):
     bid_size: int = Field(ge=0)
     ask_size: int = Field(ge=0)
     quality: Literal["real", "indicative", "synthetic"] = "real"
+    source: str | None = Field(None, max_length=80)
 
     @field_validator("timestamp")
     @classmethod
@@ -297,6 +298,7 @@ class Order(Model):
     signal_id: str | None = None
     entry_spot: float | None = Field(None, gt=0)
     entry_research: EntryResearch | None = None
+    execution_quote: Quote | None = None
 
     @property
     def terminal(self) -> bool:
@@ -304,6 +306,7 @@ class Order(Model):
 
 
 class Position(Model):
+    entry_quote: Quote | None = None
     contract: Contract
     entry_price: float
     entry_spot: float | None = Field(None, gt=0)

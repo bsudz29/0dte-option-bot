@@ -68,14 +68,14 @@ async def test_bad_primary_books_use_valid_fallback_only_for_management(
 
     fallback = SimpleNamespace(
         quotes=AsyncMock(
-            return_value={contract.symbol: quote.model_copy(update={"quality": "indicative"})}
+            return_value={contract.symbol: quote.model_copy(update={"quality": "real"})}
         )
     )
-    shadow = SimpleNamespace(emit=Mock())
+    shadow = SimpleNamespace(emit=Mock(), quotes=Mock())
     books = await asyncio.wait_for(
         read_exit_quotes(engine, primary, fallback, shadow, primary_timeout=0.02), 0.5
     )
-    assert books[contract.symbol].quality == "indicative"
+    assert books[contract.symbol].quality == "real"
     assert engine.state.position is not None and not broker.orders
     assert shadow.emit.call_args.args[1]["reason"] == "primary exit quote feed unavailable"
     logs = engine.store.recent("events")
@@ -114,7 +114,7 @@ async def test_both_feeds_unusable_still_poll_a_working_exit(
             }
         )
     )
-    shadow = SimpleNamespace(emit=Mock())
+    shadow = SimpleNamespace(emit=Mock(), quotes=Mock())
     books = await read_exit_quotes(engine, primary, fallback, shadow)
     assert books == {} and "awaiting fresh" in engine.state.error
     await engine.manage(books, at)
@@ -393,7 +393,7 @@ async def test_engine_closes_with_fallback_while_primary_quote_request_hangs(
     broker.submit = submit
     fallback = SimpleNamespace(
         quotes=AsyncMock(
-            return_value={contract.symbol: quote.model_copy(update={"quality": "indicative"})}
+            return_value={contract.symbol: quote.model_copy(update={"quality": "real"})}
         )
     )
     result = await asyncio.wait_for(
