@@ -13,16 +13,17 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from fastapi import Depends, FastAPI, HTTPException, Request, Response
+from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response
 from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import Field
 
 from .backtest import dataset_path
+from .http_limits import MAX_REQUEST_BODY_BYTES, RequestBodyLimitMiddleware
 from .models import MarketState, Model, Settings, now_utc
 from .rules import ET, entry_alignment, session_close
 from .shadow_runtime import read_status as shadow_status
-from .storage import Store
+from .storage import InvalidJournalCursor, Store
 
 
 class Login(Model):
@@ -94,6 +95,7 @@ def create_app(directory: str | Path | None = None, *, password: str | None = No
         raise RuntimeError("Set DASHBOARD_PASSWORD to a unique password of at least 16 characters")
     expected_password = hashlib.sha256(password.encode()).digest()
     app = FastAPI(title="Intraday Paper Bot", docs_url=None, redoc_url=None, openapi_url=None)
+    app.add_middleware(RequestBodyLimitMiddleware)
     app.state.store = store
     attempts: OrderedDict[str, list[float]] = OrderedDict()
     sse_clients = 0
@@ -106,7 +108,9 @@ def create_app(directory: str | Path | None = None, *, password: str | None = No
             length = int(request.headers.get("content-length", "0"))
         except ValueError:
             return Response(status_code=400)
-        if length > 16384:
+        if length < 0:
+            return Response(status_code=400)
+        if length > MAX_REQUEST_BODY_BYTES:
             return Response("Request too large", status_code=413)
         if request.method not in {"GET", "HEAD"}:
             origin = request.headers.get("origin")
@@ -236,6 +240,13 @@ def create_app(directory: str | Path | None = None, *, password: str | None = No
     @app.get("/api/status", dependencies=[Depends(authenticate)])
     def status():
         return snapshot()
+
+    @app.get("/api/journal", dependencies=[Depends(authenticate)])
+    def journal(limit: int = Query(50, ge=1, le=100), cursor: str | None = Query(None, max_length=2048)):
+        try:
+            return store.journal_page(limit=limit, cursor=cursor)
+        except InvalidJournalCursor:
+            raise HTTPException(400, "Invalid journal cursor; refresh the latest records") from None
 
     @app.get("/api/heartbeat", dependencies=[Depends(authenticate)])
     def heartbeat():

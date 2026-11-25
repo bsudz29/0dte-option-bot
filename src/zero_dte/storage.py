@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import base64
 import gzip
 import json
 import os
@@ -14,6 +15,10 @@ from .models import EngineState, now_utc
 
 def json_text(value: object) -> str:
     return json.dumps(value, separators=(",", ":"), allow_nan=False)
+
+
+class InvalidJournalCursor(ValueError):
+    pass
 
 
 class Store:
@@ -139,6 +144,48 @@ class Store:
                         pass
             result.append(item)
         return result
+
+    def journal_page(self, *, limit: int = 50, cursor: str | None = None) -> dict:
+        """Read a bounded page from a fixed insertion snapshot, with stable tie ordering."""
+        if not 1 <= limit <= 100:
+            raise ValueError("Invalid journal page size")
+        anchor, before = None, None
+        if cursor is not None:
+            try:
+                if len(cursor) > 2048:
+                    raise ValueError
+                raw = json.loads(base64.b64decode(cursor + "=" * (-len(cursor) % 4), altchars=b"-_", validate=True))
+                anchor, before = raw["anchor"], raw["before"]
+                if (raw.get("v") != 1 or type(anchor) is not int or not 0 <= anchor <= 2**63 - 1
+                    or (before is not None and (not isinstance(before, list) or len(before) != 2
+                        or not all(isinstance(x, str) for x in before)
+                        or not 0 < len(before[0]) <= 80 or not 0 < len(before[1]) <= 128))):
+                    raise ValueError
+            except (ValueError, TypeError, KeyError, UnicodeError):
+                raise InvalidJournalCursor("Invalid journal cursor") from None
+        with self.connection() as db:
+            db.execute("BEGIN")
+            if anchor is None:
+                anchor = db.execute("SELECT coalesce(max(rowid),0) FROM trades").fetchone()[0]
+            total = db.execute("SELECT count(*) FROM trades WHERE rowid<=?", (anchor,)).fetchone()[0]
+            where, params = "rowid<=?", [anchor]
+            if before:
+                where += " AND (created_at,id)<(?,?)"
+                params.extend(before)
+            rows = db.execute(f"SELECT id,payload,created_at FROM trades WHERE {where} "
+                              "ORDER BY created_at DESC,id DESC LIMIT ?", (*params, limit + 1)).fetchall()
+        has_more, rows = len(rows) > limit, rows[:limit]
+        def encode(before):
+            value = {"v": 1, "anchor": anchor, "before": before}
+            return base64.urlsafe_b64encode(json_text(value).encode()).decode().rstrip("=")
+
+        current_cursor = encode(before)
+        next_cursor = None
+        if has_more:
+            last = rows[-1]
+            next_cursor = encode([last["created_at"], last["id"]])
+        return {"items": [{**dict(row), "payload": json.loads(row["payload"])} for row in rows],
+                "total": total, "cursor": current_cursor, "next_cursor": next_cursor, "limit": limit}
 
     def enqueue_job(self, dataset: str, settings: dict) -> str:
         identifier, stamp = str(uuid.uuid4()), now_utc().isoformat()

@@ -49,6 +49,10 @@ test('delayed stream preserves charts and shows current engine health; real stal
   await expect(chart).toBeVisible();
   await expect(page.locator('.candle-kind time')).toHaveAttribute('datetime',selectedTime!);
   await expect(page.getByRole('group',{name:'Chart overlays'}).getByRole('button',{name:'EMA 9',exact:true})).not.toContainText('—');
+  await page.request.post('/__test/shadow', {data:{mode:'quote_recovery'}});
+  await page.getByRole('navigation',{name:'Main navigation'}).getByRole('button',{name:'Experiment',exact:true}).click();
+  await expect(page.getByRole('region',{name:'Daily recording status'})).not.toContainText('Recorder current');
+  await page.getByRole('navigation',{name:'Main navigation'}).getByRole('button',{name:'Overview',exact:true}).click();
   await page.evaluate(()=>(window as any).connectionProbe.delayed=false);
   await expect(header).toHaveText('Desk connected',{timeout:10000});
   const settingsBefore = (await (await page.request.get('/api/status')).json()).settings;
@@ -70,4 +74,31 @@ test('delayed stream preserves charts and shows current engine health; real stal
   await expect(page.getByRole('button',{name:/^(Pause entries|Resume bot)$/})).toBeDisabled();
   healthMode='healthy';
   await expect(engine).toHaveText('Bot running',{timeout:10000});
+  await page.request.post('/__test/shadow', {data:{mode:'disabled'}});
+});
+
+test('a malformed first initializer opens a fresh stream and restores the charts', async ({page}) => {
+  await page.addInitScript(() => {
+    const Base = window.EventSource;
+    const probe = (window as any).initialProbe = {connections:0, dropped:false};
+    window.EventSource = class extends Base {
+      constructor(url:string) {
+        super(url); probe.connections++;
+        let handler: ((event:MessageEvent)=>void) | null = null;
+        Object.defineProperty(this, 'onmessage', {get:()=>handler, set:value=>{handler=value;}});
+        this.addEventListener('message', event => {
+          if (!probe.dropped) {probe.dropped=true;handler?.(new MessageEvent('message',{data:'{broken'}));}
+          else handler?.(event);
+        });
+      }
+    };
+  });
+  await page.goto('/');
+  await page.getByLabel('Dashboard password').fill('browser-test-password');
+  await page.getByRole('button',{name:'Open trading desk'}).click();
+  await expect(page.locator('.connection-text')).toHaveText('Desk connected',{timeout:20000});
+  await expect(page.getByRole('img',{name:/SPY one-minute candlestick chart/})).toBeVisible();
+  expect(await page.evaluate(()=>(window as any).initialProbe.connections)).toBe(2);
+  await page.waitForTimeout(3000);
+  expect(await page.evaluate(()=>(window as any).initialProbe.connections)).toBe(2);
 });

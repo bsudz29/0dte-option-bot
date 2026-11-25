@@ -11,6 +11,7 @@ import { ShadowExperiment } from './ShadowExperiment';
 import './secondary.css';
 import { hydrateSnapshot } from './stream';
 import { useEngineHealth } from './useEngineHealth';
+import { TradeJournal } from './TradeJournal';
 
 const dollars = (n: number | null | undefined) => n == null ? '—' : new Intl.NumberFormat('en-US', {
   style: 'currency', currency: 'USD', minimumFractionDigits: 2,
@@ -161,25 +162,7 @@ function journalTime(timestamp: string) {
 }
 
 function TradeTable({data}: {data: Snapshot}) {
-  const count = data.trades.length;
-  return <section className="panel trade-journal" aria-labelledby="journal-heading">
-    <div className="panel-head">
-      <h2 id="journal-heading">Trade journal</h2>
-      {count > 0 && <span className="section-meta">{count} closed {count === 1 ? 'trade' : 'trades'}</span>}
-    </div>
-    {count ? <div className="table-scroll"><table aria-labelledby="journal-heading">
-      <thead><tr><th scope="col">Contract / closed</th><th scope="col">Entry</th><th scope="col">Exit</th><th scope="col">Net P&L</th><th scope="col">Close reason</th></tr></thead>
-      <tbody>{data.trades.map(({payload: trade}) => <tr key={trade.id}>
-        <td className="journal-contract"><strong>{trade.symbol}</strong><time className="table-sub" dateTime={trade.exit_time}>{journalTime(trade.exit_time)}</time></td>
-        <td className="journal-number"><span className="mobile-column" aria-hidden="true">Entry</span>{dollars(trade.entry_price)}</td>
-        <td className="journal-number"><span className="mobile-column" aria-hidden="true">Exit</span>{dollars(trade.exit_price)}</td>
-        <td className="journal-number journal-pnl"><span className="mobile-column" aria-hidden="true">Net P&L</span>
-          <strong className={trade.pnl < 0 ? 'negative' : trade.pnl > 0 ? 'positive' : undefined}>{trade.pnl > 0 ? '+' : ''}{dollars(trade.pnl)}</strong>
-        </td>
-        <td className="journal-reason"><span className="mobile-column" aria-hidden="true">Close reason</span>{trade.reason}{trade.exit_quote && <span className="table-sub">Exit data: {trade.exit_quote.source || 'Source not recorded'} · {trade.exit_quote.quality}</span>}</td>
-      </tr>)}</tbody>
-    </table></div> : <div className="record-empty"><strong>No closed trades yet</strong><p>Trades appear here after the broker confirms the exit fill.</p></div>}
-  </section>;
+  return <TradeJournal revision={data.trades.map(row => row.payload.id).join('|')}/>;
 }
 
 function Strategy({data, save, busy}: {data: Snapshot; save: (settings: Settings) => Promise<void>; busy: boolean}) {
@@ -297,24 +280,34 @@ function App() {
   useEffect(() => {const timer = setInterval(() => setTick(Date.now()), 2000); return () => clearInterval(timer);}, []);
   useEffect(() => {
     if (!csrf) return;
-    let canceled = false, streamed = false;
+    let canceled = false, abandoned = false, streamed = false;
     let previous: Snapshot | null = null;
+    let retry: ReturnType<typeof setTimeout> | undefined;
+    const recover = () => {
+      if (canceled || abandoned || retry) return;
+      abandoned = true; resetStream(); setConnected(false); events.close();
+      const delay = Math.max(1000, lastResync.current + 30000 - performance.now());
+      retry = setTimeout(() => {
+        if (!canceled) {lastResync.current = performance.now(); setStreamEpoch(epoch => epoch + 1);}
+      }, delay);
+    };
     // A complete stream initializer normally wins; avoid downloading the large history twice.
     const bootstrap = setTimeout(() => {
       if (!canceled && !streamed) request('/api/status').then(r => {
         if (!canceled && !streamed) {setData(r); setReceivedAt(performance.now());}
-      }).catch(e => announce(e.message));
+      }).catch(e => {if (!canceled) announce(e.message);});
     }, 5000);
     setConnected(false);
     const events = new EventSource('/api/events?compact=1&journal_delta=1');
     events.onmessage = event => {
-      if (canceled) return;
+      if (canceled || abandoned) return;
       try { const snapshot = hydrateSnapshot(JSON.parse(event.data), previous); previous = snapshot; streamed = true; setData(snapshot); setReceivedAt(performance.now()); setConnected(true); observe(snapshot); }
-      catch { resetStream(); setConnected(false); }
+      catch { recover(); }
     };
-    events.onerror = () => { resetStream(); setConnected(false); };
-    events.addEventListener('expired', () => {setCsrf(null); setData(null); events.close();});
-    return () => {canceled = true; clearTimeout(bootstrap); resetStream(); events.close();};
+    events.onerror = () => {if (!canceled) {resetStream(); setConnected(false);}};
+    events.addEventListener('expired', () => {if (!canceled) {setCsrf(null); setData(null); events.close();}});
+    const initializerDeadline = setTimeout(() => {if (!streamed) recover();}, 15000);
+    return () => {canceled = true; clearTimeout(bootstrap); clearTimeout(initializerDeadline); clearTimeout(retry); resetStream(); events.close();};
   }, [csrf, announce, observe, resetStream, streamEpoch]);
   useEffect(() => {
     if (!pendingId || !data) return;
@@ -378,7 +371,7 @@ function App() {
       <p className="session-clock"><span>{new Date(tick).toLocaleDateString('en-US', {timeZone: 'America/New_York', weekday: 'short', month: 'short', day: 'numeric', year: 'numeric'})}</span><time dateTime={new Date(tick).toISOString()}>{clock(new Date(tick).toISOString())} ET</time></p>
     </div>{tab !== 'Experiment' && <div className="bot-controls">{controls}</div>}</div>
     {message && <div className="toast" role="status"><Activity size={17}/><span>{message}</span><button className="text-button" onClick={() => setMessage('')}>Dismiss</button></div>}
-    {!data ? <section className="panel empty-state"><RefreshCw size={24}/><p>Loading engine state…</p></section> : tab === 'Experiment' ? <ShadowExperiment data={data.shadow_experiment} connected={connected}/> : <>
+    {!data ? <section className="panel empty-state"><RefreshCw size={24}/><p>Loading engine state…</p></section> : tab === 'Experiment' ? <ShadowExperiment data={data.shadow_experiment} connected={connected && !updatesDelayed}/> : <>
       <div className={`status-strip ${engine?.error || stale || !engine?.connected ? 'attention' : ''}`}><div><span className={`status-dot ${paused || stale || !engine?.connected ? 'idle' : ''}`}/><strong>{engineLabel}</strong><span className="status-description">{engineNote}</span></div><span className="small mono">{data.settings.enabled_symbols.join(' / ')} · 0DTE</span></div>
       {data.feed_quality !== 'real' && <div className="feed-notice"><CircleHelp size={15}/><span>{data.feed_quality === 'unconfigured' ? 'Market data is not configured.' : 'Development feed · Indicative or limited coverage. Paper results cannot validate scalping performance.'}</span></div>}
       {tab === 'Overview' && !stale && connected && data.alert_status?.status === 'degraded' && <div className="feed-notice"><span>Webhook delivery is degraded.</span><button className="text-button" onClick={() => setTab('Activity')}>View delivery status</button></div>}

@@ -293,3 +293,7 @@
   .market-tabs { gap: 0; }
   .market-tabs button { flex: 1; padding-inline: 10px; gap: 6px; }
 }
+
+.journal-pagination { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; padding: 14px var(--panel-pad); border-top: 1px solid var(--line); font-size: 12px; }
+.journal-pagination > div { display: flex; gap: 8px; flex-wrap: wrap; }
+.journal-pagination button { padding: 7px 10px; font-size: 12px; }
