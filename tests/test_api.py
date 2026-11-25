@@ -115,6 +115,87 @@ def test_command_lookup_survives_recent_window_and_reports_terminal_status(clien
     assert result["result"] == ("Rejected by engine" if rejected else "Applied by engine")
 
 
+def test_withdraw_requires_authentication_csrf_and_valid_identity(client):
+    url = f"/api/commands/{uuid.uuid4()}/withdraw"
+    assert client.post(url).status_code == 401
+    headers = login(client)
+    assert client.post(url).status_code == 403
+    assert client.post("/api/commands/invalid/withdraw", headers=headers).status_code == 422
+    assert client.app.state.store.recent("commands") == []
+
+
+def test_withdraw_missing_command_is_idempotent_and_blocks_late_controls_and_settings(client):
+    headers = login(client)
+    identifier = str(uuid.uuid4())
+    url = f"/api/commands/{identifier}/withdraw"
+    before = client.get("/api/status").json()
+    response = client.post(url, headers=headers)
+    assert response.status_code == 200
+    marker = response.json()
+    assert marker["withdrawn"] and marker["status"] == "rejected"
+    assert client.post(url, headers=headers).json() == marker
+    assert client.post("/api/commands", headers=headers, json={
+        "id": identifier, "kind": "resume",
+    }).status_code == 409
+    assert client.put("/api/settings", headers=headers, json={
+        "id": identifier, "expected_version": 1, "settings": Settings().model_dump(),
+    }).status_code == 409
+    assert client.get(f"/api/commands/{identifier}").json()["kind"] == "withdrawn"
+    assert client.app.state.store.queued() == []
+    after = client.get("/api/status").json()
+    for key in ("paused", "flatten_requested", "position", "order", "settings", "settings_revision"):
+        assert after[key] == before[key]
+
+
+@pytest.mark.parametrize("status", ["queued", "applied", "rejected"])
+def test_withdraw_preserves_already_accepted_commands(client, status):
+    headers = login(client)
+    identifier = str(uuid.uuid4())
+    store = client.app.state.store
+    store.command(identifier, "pause", {})
+    if status != "queued":
+        store.acknowledge(identifier, "Existing result", rejected=status == "rejected")
+    before = client.get(f"/api/commands/{identifier}").json()
+    result = client.post(f"/api/commands/{identifier}/withdraw", headers=headers).json()
+    assert not result.pop("withdrawn")
+    assert result == before
+    assert client.get(f"/api/commands/{identifier}").json() == before
+
+
+def test_withdraw_and_submission_race_cannot_queue_a_withdrawn_identity(client):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    headers = login(client)
+    store = client.app.state.store
+    for _ in range(8):
+        identifier, barrier = str(uuid.uuid4()), Barrier(2)
+
+        def submit():
+            barrier.wait()
+            try:
+                return store.command(identifier, "resume", {})
+            except ValueError:
+                return None
+
+        def withdraw():
+            barrier.wait()
+            return client.post(f"/api/commands/{identifier}/withdraw", headers=headers).json()
+
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            submission = executor.submit(submit)
+            withdrawal = executor.submit(withdraw)
+            submitted, withdrawn = submission.result(), withdrawal.result()
+        result = client.get(f"/api/commands/{identifier}").json()
+        if withdrawn["withdrawn"]:
+            assert submitted is None
+            assert result["kind"] == "withdrawn" and result["status"] == "rejected"
+            assert identifier not in {row["id"] for row in store.queued()}
+        else:
+            assert submitted["id"] == identifier
+            assert result["kind"] == "resume" and result["status"] == "queued"
+
+
 def test_login_rate_limit_and_minimum_password(tmp_path, client):
     for _ in range(10):
         assert client.post("/api/login", json={"password": "wrong"}).status_code == 401
