@@ -78,6 +78,43 @@ def test_command_ack_is_not_broker_execution(client):
     assert not client.get("/api/status").json()["flatten_requested"]
 
 
+def test_command_lookup_is_authenticated_validated_and_read_only(client):
+    identifier = str(uuid.uuid4())
+    url = f"/api/commands/{identifier}"
+    assert client.get(url).status_code == 401
+    headers = login(client)
+    assert client.get(url).status_code == 404
+    assert client.get("/api/commands/not-a-uuid").status_code == 422
+    assert client.post("/api/commands", headers=headers, json={
+        "id": identifier, "kind": "flatten",
+    }).status_code == 202
+    response = client.get(url)
+    assert response.status_code == 200
+    assert response.headers["cache-control"] == "no-store"
+    assert response.json()["status"] == "queued"
+    assert response.json()["kind"] == "flatten"
+    assert "payload" not in response.json()
+    assert not client.get("/api/status").json()["flatten_requested"]
+    assert client.app.state.store.queued()[0]["id"] == identifier
+
+
+@pytest.mark.parametrize("rejected", [False, True])
+def test_command_lookup_survives_recent_window_and_reports_terminal_status(client, rejected):
+    headers = login(client)
+    identifier = str(uuid.uuid4())
+    client.post("/api/commands", headers=headers, json={"id": identifier, "kind": "pause"})
+    store = client.app.state.store
+    for _ in range(20):
+        store.command(str(uuid.uuid4()), "pause", {})
+    store.acknowledge(identifier, "Rejected by engine" if rejected else "Applied by engine",
+                      rejected=rejected)
+    assert identifier not in {row["id"] for row in client.get("/api/status").json()["commands"]}
+    result = client.get(f"/api/commands/{identifier}").json()
+    assert result["id"] == identifier
+    assert result["status"] == ("rejected" if rejected else "applied")
+    assert result["result"] == ("Rejected by engine" if rejected else "Applied by engine")
+
+
 def test_login_rate_limit_and_minimum_password(tmp_path, client):
     for _ in range(10):
         assert client.post("/api/login", json={"password": "wrong"}).status_code == 401

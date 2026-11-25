@@ -307,6 +307,18 @@ def create_app(directory: str | Path | None = None, *, password: str | None = No
         except ValueError as error:
             raise HTTPException(409, str(error)) from error
 
+    @app.get("/api/commands/{identifier}", dependencies=[Depends(authenticate)])
+    def command_status(identifier: uuid.UUID):
+        # Acknowledgments must remain addressable after leaving the compact stream window.
+        with store.connection() as db:
+            row = db.execute(
+                "SELECT id,kind,status,result,created_at,updated_at FROM commands WHERE id=?",
+                (str(identifier),),
+            ).fetchone()
+        if row is None:
+            raise HTTPException(404, "Command not found; acknowledgment cannot be confirmed")
+        return dict(row)
+
     @app.put("/api/settings", status_code=202, dependencies=[Depends(authenticate)])
     def settings(body: SettingsRequest):
         try:

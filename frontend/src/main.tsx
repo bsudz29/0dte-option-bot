@@ -2,7 +2,7 @@ import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import { Activity, ArrowDownLeft, ArrowUpRight, Check, CircleHelp, Clock3,
   LogOut, Pause, Play, RefreshCw, Square } from 'lucide-react';
-import type { Report, Settings, Snapshot, Symbol } from './types';
+import type { Command, Report, Settings, Snapshot, Symbol } from './types';
 import './style.css';
 import { MarketChart } from './PriceChart';
 import { AlertPanel, useBrowserSound } from './Alerts';
@@ -35,6 +35,10 @@ const presets = [
   {id: 'probable_breakout', title: 'Probable + breakout', text: '3/4 or higher. Close beyond the prior high or low.'},
 ] as const;
 
+class HttpError extends Error {
+  constructor(message: string, readonly status: number) {super(message);}
+}
+
 async function request(path: string, options: RequestInit = {}, csrf = '') {
   const response = await fetch(path, {...options, credentials: 'same-origin', headers: {
     'Content-Type': 'application/json', ...(csrf ? {'X-CSRF-Token': csrf} : {}), ...options.headers,
@@ -44,7 +48,7 @@ async function request(path: string, options: RequestInit = {}, csrf = '') {
     const detail = typeof data.detail === 'string' ? data.detail : data.detail?.map(
       (e: {loc: string[]; msg: string}) => `${e.loc.slice(1).join('.')}: ${e.msg}`,
     ).join('; ');
-    throw new Error(detail || `Request failed (${response.status})`);
+    throw new HttpError(detail || `Request failed (${response.status})`, response.status);
   }
   return response.json();
 }
@@ -274,8 +278,13 @@ function App() {
   const [receivedAt, setReceivedAt] = useState<number | null>(null);
   const [selectedSymbol, setSelectedSymbol] = useState<Symbol>('SPY');
   const [connected, setConnected] = useState(false), [message, setMessage] = useState(''), [busy, setBusy] = useState(false);
-  const [tick, setTick] = useState(Date.now()), [pendingId, setPendingId] = useState<string | null>(null);
+  const [tick, setTick] = useState(Date.now()), [pendingIds, setPendingIds] = useState<string[]>([]);
+  const [flattenBusy, setFlattenBusy] = useState(false);
+  const flattenInFlight = useRef(false), sessionRef = useRef(csrf);
+  const flattenRequest = useRef<{session: string; id: string} | null>(null);
+  sessionRef.current = csrf;
   const announce = useCallback((v: string) => setMessage(v), []);
+  useEffect(() => {setPendingIds([]); setBusy(false); setFlattenBusy(false); flattenInFlight.current = false; flattenRequest.current = null;}, [csrf]);
   useEffect(() => {request('/api/session').then(r => setCsrf(r.csrf)).catch(() => {}).finally(() => setInitializing(false));}, []);
   useEffect(() => {const timer = setInterval(() => setTick(Date.now()), 2000); return () => clearInterval(timer);}, []);
   useEffect(() => {
@@ -311,18 +320,69 @@ function App() {
     return () => {canceled = true; bootstrapController.abort(); clearTimeout(bootstrap); clearTimeout(initializerDeadline); clearTimeout(retry); resetStream(); events.close();};
   }, [csrf, announce, observe, resetStream, streamEpoch]);
   useEffect(() => {
-    if (!pendingId || !data) return;
-    const command = data.commands.find(c => c.id === pendingId);
-    if (command && command.status !== 'queued') {
-      setMessage(`${command.status === 'rejected' ? 'Rejected' : 'Engine acknowledged'}: ${command.result}`);
-      setPendingId(null);
+    if (!csrf || pendingIds.length === 0) return;
+    let canceled = false, timer: ReturnType<typeof setTimeout> | undefined, warned = false;
+    let controller: AbortController | undefined;
+    const started = performance.now();
+    async function poll() {
+      controller = new AbortController();
+      const signal = controller.signal, deadline = setTimeout(() => controller?.abort(), 5000);
+      let unresolved = false;
+      try {
+        await Promise.all(pendingIds.map(async id => {
+          try {
+            const result: Command = await request('/api/commands/' + id, {signal});
+            if (result.id !== id || !['queued', 'applied', 'rejected'].includes(result.status)) throw new Error('Invalid acknowledgment');
+            if (!canceled && result.status !== 'queued') {
+              if (flattenRequest.current?.id === id) flattenRequest.current = null;
+              announce(`${result.status === 'rejected' ? 'Rejected' : 'Engine acknowledged'}: ${result.result}`);
+              setPendingIds(ids => ids.filter(value => value !== id));
+            } else if (result.status === 'queued') unresolved = true;
+          } catch {unresolved = true; /* Retry uncertain requests independently of the chart stream. */}
+        }));
+        if (!canceled && unresolved && !warned && performance.now() - started >= 15000) {
+          warned = true;
+          announce('Command acknowledgment delayed. The request may still apply; Flatten & pause remains available.');
+        }
+      } finally {
+        clearTimeout(deadline);
+        if (!canceled) timer = setTimeout(poll, 2000);
+      }
     }
-  }, [data, pendingId]);
+    void poll();
+    return () => {canceled = true; clearTimeout(timer); controller?.abort();};
+  }, [csrf, pendingIds, announce]);
   async function command(kind: string) {
-    if (busy || !csrf) return;
-    setBusy(true); const id = requestId();
-    try {await request('/api/commands', {method: 'POST', body: JSON.stringify({id, kind})}, csrf); setPendingId(id); setMessage(`${kind === 'flatten' ? 'Flatten & pause' : kind} queued — waiting for the engine.`);}
-    catch (e) {setMessage((e as Error).message);} finally {setBusy(false);}
+    const flatten = kind === 'flatten', session = csrf;
+    if (!session || (flatten ? flattenInFlight.current : busy || flattenInFlight.current || pendingIds.length > 0)) return;
+    if (flatten) {flattenInFlight.current = true; setFlattenBusy(true);} else setBusy(true);
+    const id = flatten ? flattenRequest.current?.id ?? requestId() : requestId();
+    if (flatten) flattenRequest.current = {session, id};
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 10000);
+    try {
+      await request('/api/commands', {method: 'POST', body: JSON.stringify({id, kind}), signal:controller.signal}, session);
+      if (sessionRef.current === session) {
+        setPendingIds(ids => ids.includes(id) ? ids : [...ids, id]);
+        setMessage(`${flatten ? 'Flatten & pause' : kind} queued — waiting for the engine.`);
+      }
+    } catch (e) {
+      if (sessionRef.current === session) {
+        if (e instanceof HttpError && [400, 401, 403, 409, 413, 422].includes(e.status)) {
+          if (flattenRequest.current?.id === id) flattenRequest.current = null;
+          setMessage(e.message);
+        } else {
+          // A lost POST response does not prove rejection; resolve the original ID.
+          setPendingIds(ids => ids.includes(id) ? ids : [...ids, id]);
+          setMessage(`${(e as Error).message}. Command outcome unconfirmed; checking acknowledgment.`);
+        }
+      }
+    } finally {
+      clearTimeout(timeout);
+      if (sessionRef.current === session) {
+        if (flatten) {flattenInFlight.current = false; setFlattenBusy(false);} else setBusy(false);
+      }
+    }
   }
   const healthCurrent = health != null && performance.now() - health.receivedAt <= 10000;
   const engine = healthCurrent ? health.value : null;
@@ -353,9 +413,9 @@ function App() {
     : engine.paused ? engine.pause_reason : !engine.connected ? 'Entries blocked while market data reconnects.'
     : updatesDelayed ? 'Engine heartbeat current. Dashboard updates are delayed; trade details may be out of date.'
     : 'Entries enabled. Monitoring exits.');
-  const controls = <><button disabled={busy || pendingId != null || stale || (paused && (!engine?.reconciled || !engine.connected))} onClick={() => command(paused ? 'resume' : 'pause')}>
+  const controls = <><button disabled={busy || flattenBusy || pendingIds.length > 0 || stale || (paused && (!engine?.reconciled || !engine.connected))} onClick={() => command(paused ? 'resume' : 'pause')}>
     {paused ? <Play size={15}/> : <Pause size={15}/>} {paused ? 'Resume bot' : 'Pause entries'}</button>
-    <button className="danger" disabled={busy || pendingId != null} onClick={() => command('flatten')}><Square size={14}/>Flatten & pause</button></>;
+    <button className="danger" disabled={flattenBusy} onClick={() => command('flatten')}><Square size={14}/>Flatten & pause</button></>;
   return <div className="app-shell"><a className="skip-link" href="#main">Skip to content</a>
     <header className="masthead"><div className="masthead-inner">
       <Brand/>
@@ -388,8 +448,16 @@ function App() {
           {market.market_error && <p className="market-error">{symbol} · {market.market_error}</p>}
           <Overview data={{...data, ...market, settings: {...data.settings, symbol}}}/>
         </>;
-      })() : tab === 'Strategy' ? <Strategy data={data} busy={busy || pendingId != null} save={async settings => {
-        setBusy(true); const id = requestId(); try {await request('/api/settings', {method: 'PUT', body: JSON.stringify({id, expected_version: data.settings_revision, settings})}, csrf); setPendingId(id); announce('Settings queued — waiting for engine validation.');} catch(e) {announce((e as Error).message); throw e;} finally {setBusy(false);}
+      })() : tab === 'Strategy' ? <Strategy data={data} busy={busy || flattenBusy || pendingIds.length > 0} save={async settings => {
+        const session = csrf;
+        setBusy(true); const id = requestId();
+        const controller = new AbortController(), timeout = setTimeout(() => controller.abort(), 10000);
+        try {await request('/api/settings', {method: 'PUT', body: JSON.stringify({id, expected_version: data.settings_revision, settings}), signal:controller.signal}, session); if (sessionRef.current === session) {setPendingIds(ids => [...ids, id]); announce('Settings queued — waiting for engine validation.');}}
+        catch(e) {if (sessionRef.current === session) {
+          if (e instanceof HttpError && [400, 401, 403, 409, 413, 422].includes(e.status)) announce(e.message);
+          else {setPendingIds(ids => [...ids, id]); announce(`${(e as Error).message}. Command outcome unconfirmed; checking acknowledgment.`);}
+        } throw e;}
+        finally {clearTimeout(timeout); if (sessionRef.current === session) setBusy(false);}
       }}/> : tab === 'Backtests' ? <Backtests data={data} csrf={csrf} announce={announce}/> : <ActivityLog data={data} stale={stale || !connected || data.engine_stale} sound={sound}/>}
     </>}
     </main></div>;
