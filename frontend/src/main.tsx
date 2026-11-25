@@ -43,6 +43,11 @@ function definitiveRefusal(error: unknown): error is HttpError {
   return error instanceof HttpError && [400, 401, 403, 409, 413, 422].includes(error.status);
 }
 
+function acknowledgmentMessage(command: Command) {
+  if (command.kind === 'withdrawn') return 'Request withdrawn. A late copy cannot apply.';
+  return `${command.status === 'rejected' ? 'Rejected' : 'Engine acknowledged'}: ${command.result}`;
+}
+
 async function request(path: string, options: RequestInit = {}, csrf = '') {
   const response = await fetch(path, {...options, credentials: 'same-origin', headers: {
     'Content-Type': 'application/json', ...(csrf ? {'X-CSRF-Token': csrf} : {}), ...options.headers,
@@ -251,7 +256,7 @@ function Strategy({data, save, busy}: {data: Snapshot; save: (settings: Settings
       {number('estimated_fee_per_side', 'Estimated fee per side', 0, 5, .01, '$')}
     </div><div className="panel-note">Strike distance applies on either side of each underlying’s price.</div></section></div>
     <div className="save-bar"><div><strong>{data.position || data.order ? 'Open trade settings stay locked' : 'Changes apply to the next position'}</strong>{(stale || data.pending_settings || dirty) && <p>{stale ? 'Settings changed in another session. Reset edits to load the latest version.' : data.pending_settings ? 'Saved settings are queued for the next position.' : 'You have unsaved edits.'}</p>}</div>
-      <div className="save-actions"><button type="button" disabled={!dirty || busy} onClick={() => {setDirty(false); setDraft({...data.pending_settings || data.settings}); setVersion(data.settings_revision);}}>Reset edits</button><button className="primary" disabled={!dirty || busy || stale}>{busy ? 'Sending…' : 'Save settings'}<Check size={16}/></button></div></div>
+      <div className="save-actions"><button type="button" disabled={!dirty || busy} onClick={() => {submittedSettings.current = null; setDirty(false); setDraft({...data.pending_settings || data.settings}); setVersion(data.settings_revision);}}>Reset edits</button><button className="primary" disabled={!dirty || busy || stale}>{busy ? 'Sending…' : 'Save settings'}<Check size={16}/></button></div></div>
   </form>;
 }
 
@@ -309,15 +314,21 @@ function App() {
   const [connected, setConnected] = useState(false), [message, setMessage] = useState(''), [busy, setBusy] = useState(false);
   const [tick, setTick] = useState(Date.now()), [pendingIds, setPendingIds] = useState<string[]>([]);
   const [flattenBusy, setFlattenBusy] = useState(false);
-  const [missingIds, setMissingIds] = useState<string[]>([]), [retryingIds, setRetryingIds] = useState<string[]>([]);
-  const pendingRequests = useRef(new Map<string, PendingRequest>()), retryInFlight = useRef(new Set<string>());
+  const [missingIds, setMissingIds] = useState<string[]>([]), [pendingActions, setPendingActions] = useState<string[]>([]);
+  const pendingRequests = useRef(new Map<string, PendingRequest>()), inFlightActions = useRef(new Set<string>());
   const flattenInFlight = useRef(false), sessionRef = useRef(csrf);
   const flattenRequest = useRef<{session: string; id: string} | null>(null);
   sessionRef.current = csrf;
   const announce = useCallback((v: string) => setMessage(v), []);
+  const finishPending = useCallback((id: string) => {
+    if (flattenRequest.current?.id === id) flattenRequest.current = null;
+    pendingRequests.current.delete(id);
+    setMissingIds(ids => ids.includes(id) ? ids.filter(value => value !== id) : ids);
+    setPendingIds(ids => ids.filter(value => value !== id));
+  }, []);
   useEffect(() => {
-    setPendingIds([]); setMissingIds([]); setRetryingIds([]); setBusy(false); setFlattenBusy(false);
-    pendingRequests.current.clear(); retryInFlight.current.clear();
+    setPendingIds([]); setMissingIds([]); setPendingActions([]); setBusy(false); setFlattenBusy(false);
+    pendingRequests.current.clear(); inFlightActions.current.clear();
     flattenInFlight.current = false; flattenRequest.current = null;
   }, [csrf]);
   useEffect(() => {request('/api/session').then(r => setCsrf(r.csrf)).catch(() => {}).finally(() => setInitializing(false));}, []);
@@ -367,17 +378,17 @@ function App() {
         await Promise.all(pendingIds.map(async id => {
           try {
             const result: Command = await request('/api/commands/' + id, {signal});
+            if (canceled || !pendingRequests.current.has(id)) return;
             if (result.id !== id || !['queued', 'applied', 'rejected'].includes(result.status)) throw new Error('Invalid acknowledgment');
-            if (!canceled) setMissingIds(ids => ids.includes(id) ? ids.filter(value => value !== id) : ids);
-            if (!canceled && result.status !== 'queued') {
-              if (flattenRequest.current?.id === id) flattenRequest.current = null;
-              pendingRequests.current.delete(id);
-              announce(`${result.status === 'rejected' ? 'Rejected' : 'Engine acknowledged'}: ${result.result}`);
-              setPendingIds(ids => ids.filter(value => value !== id));
+            setMissingIds(ids => ids.includes(id) ? ids.filter(value => value !== id) : ids);
+            if (result.status !== 'queued') {
+              finishPending(id);
+              announce(acknowledgmentMessage(result));
             } else if (result.status === 'queued') unresolved = true;
           } catch (error) {
+            if (canceled || !pendingRequests.current.has(id)) return;
             unresolved = true;
-            if (!canceled && error instanceof HttpError && error.status === 404) {
+            if (error instanceof HttpError && error.status === 404) {
               setMissingIds(ids => ids.includes(id) ? ids : [...ids, id]);
             }
           }
@@ -393,19 +404,28 @@ function App() {
     }
     void poll();
     return () => {canceled = true; clearTimeout(timer); controller?.abort();};
-  }, [csrf, pendingIds, announce]);
-  async function retryPending(id: string) {
+  }, [csrf, pendingIds, announce, finishPending]);
+  async function resolvePending(id: string, action: 'retry' | 'withdraw') {
     const original = pendingRequests.current.get(id);
-    if (!original || original.session !== csrf || retryInFlight.current.has(id)) return;
-    if (original.kind === 'resume' && flattenRequest.current) return;
-    retryInFlight.current.add(id); setRetryingIds(ids => [...ids, id]);
+    const operation = action + ':' + id;
+    if (!original || original.session !== csrf || inFlightActions.current.has(operation)) return;
+    if (action === 'retry' && (inFlightActions.current.has('withdraw:' + id) ||
+      (original.kind === 'resume' && flattenRequest.current))) return;
+    inFlightActions.current.add(operation); setPendingActions(actions => [...actions, operation]);
     const controller = new AbortController(), timeout = setTimeout(() => controller.abort(), 10000);
     try {
       // Preserve identity, payload, and settings revision even if the first request arrives late.
-      await request(original.path, {method:original.method, body:original.body, signal:controller.signal}, original.session);
+      const result: Command = await request(action === 'withdraw' ? '/api/commands/' + id + '/withdraw' : original.path,
+        {method:action === 'withdraw' ? 'POST' : original.method,
+          body:action === 'withdraw' ? undefined : original.body, signal:controller.signal}, original.session);
+      if (result.id !== id || !['queued', 'applied', 'rejected'].includes(result.status)) throw new Error('Invalid acknowledgment');
       if (sessionRef.current === original.session && pendingRequests.current.has(id)) {
         setMissingIds(ids => ids.filter(value => value !== id));
-        announce('Original request resent — waiting for engine acknowledgment.');
+        if (result.status !== 'queued') {
+          finishPending(id); announce(acknowledgmentMessage(result));
+        } else announce(action === 'withdraw'
+          ? 'Request was already accepted and may still apply; waiting for engine acknowledgment.'
+          : 'Original request resent — waiting for engine acknowledgment.');
       }
     } catch (error) {
       if (sessionRef.current === original.session && pendingRequests.current.has(id)) {
@@ -414,7 +434,7 @@ function App() {
     } finally {
       clearTimeout(timeout);
       if (sessionRef.current === original.session) {
-        retryInFlight.current.delete(id); setRetryingIds(ids => ids.filter(value => value !== id));
+        inFlightActions.current.delete(operation); setPendingActions(actions => actions.filter(value => value !== operation));
       }
     }
   }
@@ -431,12 +451,12 @@ function App() {
     const timeout = setTimeout(() => controller.abort(), 10000);
     try {
       await request('/api/commands', {method: 'POST', body, signal:controller.signal}, session);
-      if (sessionRef.current === session) {
+      if (sessionRef.current === session && pendingRequests.current.has(id)) {
         setPendingIds(ids => ids.includes(id) ? ids : [...ids, id]);
         setMessage(`${flatten ? 'Flatten & pause' : kind} queued — waiting for the engine.`);
       }
     } catch (e) {
-      if (sessionRef.current === session) {
+      if (sessionRef.current === session && pendingRequests.current.has(id)) {
         if (!wasPending && definitiveRefusal(e)) {
           if (flattenRequest.current?.id === id) flattenRequest.current = null;
           pendingRequests.current.delete(id);
@@ -504,12 +524,13 @@ function App() {
     {message && <div className="toast" role="status"><Activity size={17}/><span>{message}</span><button className="text-button" onClick={() => setMessage('')}>Dismiss</button></div>}
     {missingIds.length > 0 && <section className="panel" aria-label="Unconfirmed requests">
       <div className="panel-head"><h2>Unconfirmed requests</h2></div>
-      <p className="panel-note">These requests may still arrive. Retry sends the same original request. Flatten & pause remains available.</p>
+      <p className="panel-note">These requests may still arrive. Retry repeats the original request. Withdraw blocks a late copy only if the request has not already been accepted. Flatten & pause remains available.</p>
       <div className="journal-pagination">{missingIds.map(id => {
         const original = pendingRequests.current.get(id);
         if (!original) return null;
-        return <button type="button" key={id} disabled={retryingIds.includes(id) || (original.kind === 'resume' && !!flattenRequest.current)}
-          onClick={() => void retryPending(id)}>Retry {original.kind} request</button>;
+        return <div key={id}><button type="button" disabled={pendingActions.includes('retry:' + id) || pendingActions.includes('withdraw:' + id) || (original.kind === 'resume' && !!flattenRequest.current)}
+          onClick={() => void resolvePending(id, 'retry')}>Retry {original.kind} request</button>
+          <button type="button" disabled={pendingActions.includes('withdraw:' + id)} onClick={() => void resolvePending(id, 'withdraw')}>Withdraw {original.kind} request</button></div>;
       })}</div>
     </section>}
     {!data ? <section className="panel empty-state"><RefreshCw size={24}/><p>Loading engine state…</p></section> : tab === 'Experiment' ? <ShadowExperiment data={data.shadow_experiment} connected={connected && !updatesDelayed}/> : <>

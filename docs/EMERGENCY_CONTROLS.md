@@ -25,10 +25,27 @@ submit a newer settings draft. A late original and its retry therefore refer to 
 same command. Missing lookup results alone never prove rejection and do not clear
 the pending request. Retrying Resume is unavailable while Flatten remains unresolved.
 
+The panel also offers Withdraw. The authenticated, CSRF-protected
+`POST /api/commands/{uuid}/withdraw` serializes with submission in a short SQLite
+transaction. If the identity is still absent, it creates a durable, rejected
+`withdrawn` record that never enters the engine queue. Later control/settings
+submissions with that identity are refused. Repeated withdrawal returns the same
+record. If the request was already accepted, withdrawal preserves its queued or
+terminal state; the page waits for a queued request rather than claiming cancellation.
+This does not cancel broker orders or resolve ambiguous broker submissions.
+
+A refusal of a retry does not establish that an earlier uncertain submission failed.
+The page retains that request until acknowledgment or server-confirmed withdrawal.
+An unconfirmed Resume can be withdrawn while Flatten is awaiting acknowledgment.
+Withdraw also remains available during an in-flight retry; if it wins admission,
+that retry's late response cannot restore the completed request to pending state.
+
 Settings edits become clean when a matching saved/pending settings snapshot arrives,
 including after a lost successful PUT response. Edits made after the submitted draft
 are retained and rebased when that original draft is observed as saved; they are not
 silently included in a retry or overwritten by its acknowledgment.
+Reset edits also discards the editor's submitted-settings reference. Switching tabs
+ends that editor instance; original pending request bodies remain tracked by the page.
 
 Deploy this as an API/dashboard-only release after checking both ledger and broker
 positions/orders are flat. Retain the prior API image and override for rollback. Keep

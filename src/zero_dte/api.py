@@ -319,6 +319,25 @@ def create_app(directory: str | Path | None = None, *, password: str | None = No
             raise HTTPException(404, "Command not found; acknowledgment cannot be confirmed")
         return dict(row)
 
+    @app.post("/api/commands/{identifier}/withdraw", dependencies=[Depends(authenticate)])
+    def withdraw_command(identifier: uuid.UUID):
+        identifier = str(identifier)
+        query = "SELECT id,kind,status,result,created_at,updated_at FROM commands WHERE id=?"
+        with store.connection() as db:
+            # Serialize with submission: either preserve an accepted command or reserve
+            # its identity as nonqueued, preventing a delayed original from applying.
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute(query, (identifier,)).fetchone()
+            if row is None:
+                stamp = now_utc().isoformat()
+                db.execute(
+                    "INSERT INTO commands VALUES(?,?,'{}','rejected',?,?,?)",
+                    (identifier, "withdrawn", "Withdrawn before submission; late requests are blocked",
+                     stamp, stamp),
+                )
+                row = db.execute(query, (identifier,)).fetchone()
+        return {**dict(row), "withdrawn": row["kind"] == "withdrawn"}
+
     @app.put("/api/settings", status_code=202, dependencies=[Depends(authenticate)])
     def settings(body: SettingsRequest):
         try:

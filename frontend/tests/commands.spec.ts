@@ -8,6 +8,14 @@ async function signIn(page: Page) {
   await expect(page.getByRole('button', {name:/^(Pause entries|Resume bot)$/})).toBeEnabled();
 }
 
+async function pauseFixture(page: Page) {
+  const {csrf} = await (await page.request.get('/api/session')).json();
+  const id = await page.evaluate(()=>crypto.randomUUID());
+  expect((await page.request.post('/api/commands', {headers:{'X-CSRF-Token':csrf}, data:{id, kind:'pause'}})).status()).toBe(202);
+  await expect(page.getByRole('button', {name:'Resume bot', exact:true})).toBeEnabled();
+  return csrf;
+}
+
 test('acknowledgments resolve by ID even when the stream never contains the command', async ({page}) => {
   await page.addInitScript(() => {
     const Base = window.EventSource;
@@ -212,4 +220,123 @@ test('a lost successful settings response becomes clean when the saved settings 
   await expect(page.getByRole('button', {name:'Reset edits', exact:true})).toBeDisabled();
   await expect(cooldown).toHaveValue(value);
   await expect(page.getByText('Settings changed in another session. Reset edits to load the latest version.', {exact:true})).toHaveCount(0);
+});
+
+test('a permanently refused retry can be withdrawn and its delayed original cannot resume the bot', async ({page}) => {
+  const attempts: {id:string; kind:string}[] = [];
+  await page.route('**/api/commands', async route => {
+    attempts.push(route.request().postDataJSON());
+    await route.fulfill({status:attempts.length === 1 ? 503 : 422, json:{detail:'Submission unavailable'}});
+  });
+  await signIn(page);
+  const csrf = await pauseFixture(page);
+  await page.getByRole('button', {name:'Resume bot', exact:true}).click();
+  await page.getByRole('button', {name:'Retry resume request', exact:true}).click();
+  await expect(page.getByRole('status')).toContainText('remains unconfirmed');
+  await page.getByRole('button', {name:'Withdraw resume request', exact:true}).click();
+  await expect(page.getByRole('status')).toContainText('Request withdrawn');
+  await expect(page.getByRole('region', {name:'Unconfirmed requests'})).toHaveCount(0);
+  await expect(page.getByRole('button', {name:'Resume bot', exact:true})).toBeEnabled();
+  expect((await page.request.post('/api/commands', {headers:{'X-CSRF-Token':csrf}, data:attempts[0]})).status()).toBe(409);
+  expect((await (await page.request.get('/api/status')).json()).paused).toBe(true);
+});
+
+test('an unconfirmed Resume can be withdrawn while Flatten is awaiting acknowledgment', async ({page}) => {
+  let resume: {id:string; kind:string}, flattenId = '', allowFlattenAck = false;
+  await page.route('**/api/commands', async route => {
+    const body = route.request().postDataJSON();
+    if (body.kind === 'resume') {
+      resume = body;
+      return route.fulfill({status:503, json:{detail:'Unavailable'}});
+    }
+    flattenId = body.id;
+    await route.continue();
+  });
+  await page.route('**/api/commands/*', async route => {
+    if (route.request().url().endsWith(flattenId) && flattenId && !allowFlattenAck) {
+      return route.fulfill({json:{id:flattenId, kind:'flatten', status:'queued', result:null}});
+    }
+    await route.continue();
+  });
+  await signIn(page);
+  const csrf = await pauseFixture(page);
+  await page.getByRole('button', {name:'Resume bot', exact:true}).click();
+  const retry = page.getByRole('button', {name:'Retry resume request', exact:true});
+  await expect(retry).toBeEnabled();
+  await page.getByRole('button', {name:'Flatten & pause', exact:true}).click();
+  await expect(retry).toBeDisabled();
+  await page.getByRole('button', {name:'Withdraw resume request', exact:true}).click();
+  await expect(page.getByRole('status')).toContainText('Request withdrawn');
+  allowFlattenAck = true;
+  await expect(page.getByRole('button', {name:'Resume bot', exact:true})).toBeEnabled({timeout:10000});
+  expect((await page.request.post('/api/commands', {headers:{'X-CSRF-Token':csrf}, data:resume!})).status()).toBe(409);
+  expect((await (await page.request.get('/api/status')).json()).paused).toBe(true);
+});
+
+test('withdrawal preserves an already accepted command until its real acknowledgment arrives', async ({page}) => {
+  let original: {id:string; kind:string}, state = 'missing';
+  await page.route('**/api/commands', async route => {
+    original = route.request().postDataJSON();
+    await route.fulfill({status:503, json:{detail:'Unavailable'}});
+  });
+  await page.route('**/api/commands/*', async route => {
+    if (state === 'missing') return route.fulfill({status:404, json:{detail:'Not found'}});
+    await route.fulfill({json:{...original!, status:state, result:'Applied by engine'}});
+  });
+  await page.route('**/api/commands/*/withdraw', async route => {
+    state = 'queued';
+    await route.fulfill({json:{...original!, status:'queued', result:null, withdrawn:false}});
+  });
+  await signIn(page);
+  await page.getByRole('button', {name:/^(Pause entries|Resume bot)$/}).click();
+  await page.getByRole('button', {name:/Withdraw (pause|resume) request/}).click();
+  await expect(page.getByRole('status')).toContainText('already accepted and may still apply');
+  await expect(page.getByRole('button', {name:/^(Pause entries|Resume bot)$/})).toBeDisabled();
+  state = 'applied';
+  await expect(page.getByRole('status')).toContainText('Engine acknowledged', {timeout:10000});
+  await expect(page.getByRole('button', {name:/^(Pause entries|Resume bot)$/})).toBeEnabled();
+});
+
+test('a lost successful withdrawal response is resolved by lookup without reactivating the request', async ({page}) => {
+  await page.route('**/api/commands', route => route.fulfill({status:503, json:{detail:'Unavailable'}}));
+  await page.route('**/api/commands/*/withdraw', async route => {
+    await route.fetch();
+    await route.abort('failed');
+  });
+  await signIn(page);
+  await page.getByRole('button', {name:/^(Pause entries|Resume bot)$/}).click();
+  await page.getByRole('button', {name:/Withdraw (pause|resume) request/}).click();
+  await expect(page.getByRole('status')).toContainText('Request withdrawn', {timeout:10000});
+  await expect(page.getByRole('button', {name:/^(Pause entries|Resume bot)$/})).toBeEnabled();
+  await expect(page.getByRole('region', {name:'Unconfirmed requests'})).toHaveCount(0);
+});
+
+test('withdrawal can beat an in-flight retry and its late refusal cannot restore pending state', async ({page}) => {
+  let release!: () => void;
+  const held = new Promise<void>(resolve => {release = resolve;});
+  let attempts = 0, retryStarted = false, lateStatus = 0;
+  await page.route('**/api/commands', async route => {
+    attempts++;
+    if (attempts === 1) return route.fulfill({status:503, json:{detail:'Unavailable'}});
+    retryStarted = true;
+    await held;
+    const response = await route.fetch();
+    lateStatus = response.status();
+    await route.fulfill({response});
+  });
+  await signIn(page);
+  await pauseFixture(page);
+  await page.getByRole('button', {name:'Resume bot', exact:true}).click();
+  await page.getByRole('button', {name:'Retry resume request', exact:true}).click();
+  await expect.poll(()=>retryStarted).toBe(true);
+  const withdraw = page.getByRole('button', {name:'Withdraw resume request', exact:true});
+  await expect(withdraw).toBeEnabled();
+  await withdraw.click();
+  await expect(page.getByRole('status')).toContainText('Request withdrawn');
+  await expect(page.getByRole('button', {name:'Resume bot', exact:true})).toBeEnabled();
+  release();
+  await expect.poll(()=>lateStatus).toBe(409);
+  await expect(page.getByRole('region', {name:'Unconfirmed requests'})).toHaveCount(0);
+  await expect(page.getByRole('button', {name:'Resume bot', exact:true})).toBeEnabled();
+  expect((await (await page.request.get('/api/status')).json()).paused).toBe(true);
 });
