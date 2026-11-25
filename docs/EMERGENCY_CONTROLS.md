@@ -18,6 +18,18 @@ lookup. Definite API validation/authentication/queue refusals do not leave a pha
 pending command. Normal controls wait for unresolved commands; emergency Flatten does
 not. Signing out clears session-local pending state and abandons old lookup results.
 
+If a lost submission response is followed by a missing-command (404) lookup, an
+Unconfirmed requests panel offers an explicit retry. It resends the original UUID,
+request body, and settings revision; it does not generate a replacement identity or
+submit a newer settings draft. A late original and its retry therefore refer to the
+same command. Missing lookup results alone never prove rejection and do not clear
+the pending request. Retrying Resume is unavailable while Flatten remains unresolved.
+
+Settings edits become clean when a matching saved/pending settings snapshot arrives,
+including after a lost successful PUT response. Edits made after the submitted draft
+are retained and rebased when that original draft is observed as saved; they are not
+silently included in a retry or overwritten by its acknowledgment.
+
 Deploy this as an API/dashboard-only release after checking both ledger and broker
 positions/orders are flat. Retain the prior API image and override for rollback. Keep
 engine/shadow containers, settings, captures, protocol, and implementation fingerprint

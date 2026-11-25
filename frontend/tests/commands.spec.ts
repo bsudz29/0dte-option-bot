@@ -119,3 +119,97 @@ test('a refused command does not leave normal controls waiting for a nonexistent
   await expect(normal).toBeEnabled();
   await expect(page.getByRole('button', {name:'Flatten & pause'})).toBeEnabled();
 });
+
+test('a command lost before reaching the API can be retried without reloading or changing its ID', async ({page}) => {
+  const attempts: {id:string; kind:string}[] = [];
+  await page.route('**/api/commands', async route => {
+    attempts.push(route.request().postDataJSON());
+    if (attempts.length === 1) return route.fulfill({status:503, json:{detail:'Proxy unavailable'}});
+    const response = await route.fetch();
+    // Model the original request arriving after the retry has already been accepted.
+    const {csrf} = await (await page.request.get('/api/session')).json();
+    expect((await page.request.post('/api/commands', {headers:{'X-CSRF-Token':csrf}, data:attempts[0]})).status()).toBe(202);
+    await route.fulfill({response});
+  });
+  await signIn(page);
+  await page.getByRole('button', {name:/^(Pause entries|Resume bot)$/}).click();
+  const recovery = page.getByRole('region', {name:'Unconfirmed requests'});
+  await expect(recovery).toBeVisible();
+  await expect(page.getByRole('button', {name:/^(Pause entries|Resume bot)$/})).toBeDisabled();
+  expect(attempts).toHaveLength(1);
+  await expect(page.getByRole('button', {name:'Flatten & pause'})).toBeEnabled();
+  await recovery.getByRole('button', {name:/Retry (pause|resume) request/}).click();
+  await expect(page.getByRole('status')).toContainText('Engine acknowledged', {timeout:10000});
+  expect(attempts).toHaveLength(2);
+  expect(attempts[1]).toEqual(attempts[0]);
+  const snapshot = await (await page.request.get('/api/status')).json();
+  expect(snapshot.commands.filter((row: {id:string})=>row.id===attempts[0].id)).toHaveLength(1);
+  await expect(recovery).toHaveCount(0);
+  await expect(page.getByRole('button', {name:/^(Pause entries|Resume bot)$/})).toBeEnabled();
+});
+
+test('recovering settings preserves edits made after the original request and does not submit them', async ({page}) => {
+  const attempts: unknown[] = [];
+  await page.route('**/api/settings', async route => {
+    attempts.push(route.request().postDataJSON());
+    if (attempts.length === 1) return route.fulfill({status:503, json:{detail:'Proxy unavailable'}});
+    await route.continue();
+  });
+  await signIn(page);
+  await page.getByRole('button', {name:'Strategy', exact:true}).click();
+  const cooldown = page.getByLabel('Entry cooldown');
+  const edited = await cooldown.inputValue();
+  const original = edited === '2' ? '3' : '2';
+  await cooldown.fill(original);
+  await page.getByRole('button', {name:'Save settings', exact:true}).click();
+  const retry = page.getByRole('button', {name:'Retry settings request', exact:true});
+  await expect(retry).toBeEnabled();
+  await cooldown.fill(edited);
+  await retry.click();
+  await expect(page.getByRole('status')).toContainText('Engine acknowledged', {timeout:10000});
+  await expect(page.getByRole('button', {name:'Save settings', exact:true})).toBeEnabled();
+  await expect(cooldown).toHaveValue(edited);
+  await expect(page.getByText('You have unsaved edits.', {exact:true})).toBeVisible();
+  const snapshot = await (await page.request.get('/api/status')).json();
+  expect(snapshot.settings.cooldown_minutes).toBe(Number(original));
+  expect(attempts[1]).toEqual(attempts[0]);
+});
+
+test('a settings request lost before the API retries its exact original payload and clears saved edits', async ({page}) => {
+  const attempts: unknown[] = [];
+  await page.route('**/api/settings', async route => {
+    attempts.push(route.request().postDataJSON());
+    if (attempts.length === 1) return route.fulfill({status:502, json:{detail:'Proxy unavailable'}});
+    await route.continue();
+  });
+  await signIn(page);
+  await page.getByRole('button', {name:'Strategy', exact:true}).click();
+  const cooldown = page.getByLabel('Entry cooldown');
+  const value = await cooldown.inputValue() === '2' ? '3' : '2';
+  await cooldown.fill(value);
+  await page.getByRole('button', {name:'Save settings', exact:true}).click();
+  await page.getByRole('button', {name:'Retry settings request', exact:true}).click();
+  await expect(page.getByRole('status')).toContainText('Engine acknowledged', {timeout:10000});
+  expect(attempts).toHaveLength(2);
+  expect(attempts[1]).toEqual(attempts[0]);
+  await expect(page.getByRole('button', {name:'Reset edits', exact:true})).toBeDisabled();
+  await expect(cooldown).toHaveValue(value);
+  await expect(page.getByText('You have unsaved edits.', {exact:true})).toHaveCount(0);
+});
+
+test('a lost successful settings response becomes clean when the saved settings arrive', async ({page}) => {
+  await page.route('**/api/settings', async route => {
+    await route.fetch();
+    await route.abort('failed');
+  });
+  await signIn(page);
+  await page.getByRole('button', {name:'Strategy', exact:true}).click();
+  const cooldown = page.getByLabel('Entry cooldown');
+  const value = await cooldown.inputValue() === '2' ? '3' : '2';
+  await cooldown.fill(value);
+  await page.getByRole('button', {name:'Save settings', exact:true}).click();
+  await expect(page.getByRole('status')).toContainText('Engine acknowledged', {timeout:10000});
+  await expect(page.getByRole('button', {name:'Reset edits', exact:true})).toBeDisabled();
+  await expect(cooldown).toHaveValue(value);
+  await expect(page.getByText('Settings changed in another session. Reset edits to load the latest version.', {exact:true})).toHaveCount(0);
+});

@@ -39,6 +39,10 @@ class HttpError extends Error {
   constructor(message: string, readonly status: number) {super(message);}
 }
 
+function definitiveRefusal(error: unknown): error is HttpError {
+  return error instanceof HttpError && [400, 401, 403, 409, 413, 422].includes(error.status);
+}
+
 async function request(path: string, options: RequestInit = {}, csrf = '') {
   const response = await fetch(path, {...options, credentials: 'same-origin', headers: {
     'Content-Type': 'application/json', ...(csrf ? {'X-CSRF-Token': csrf} : {}), ...options.headers,
@@ -169,13 +173,30 @@ function TradeTable({data}: {data: Snapshot}) {
   return <TradeJournal revision={data.trades.map(row => row.payload.id).join('|')}/>;
 }
 
+function sameSettings(a: Settings, b: Settings) {
+  return Object.keys(a).length === Object.keys(b).length &&
+    (Object.keys(a) as (keyof Settings)[]).every(key => JSON.stringify(a[key]) === JSON.stringify(b[key]));
+}
+
 function Strategy({data, save, busy}: {data: Snapshot; save: (settings: Settings) => Promise<void>; busy: boolean}) {
   const [draft, setDraft] = useState<Settings>(() => ({...(data.pending_settings || data.settings)}));
   const [dirty, setDirty] = useState(false);
   const [version, setVersion] = useState(data.settings_revision);
+  const submittedSettings = useRef<Settings | null>(null);
   useEffect(() => {
-    if (!dirty) { setDraft({...data.pending_settings || data.settings}); setVersion(data.settings_revision); }
-  }, [data.settings_revision, data.pending_settings, dirty]);
+    const saved = data.pending_settings || data.settings;
+    const submitted = submittedSettings.current;
+    const accepted = submitted != null && sameSettings(submitted, saved);
+    if (accepted) {
+      setVersion(data.settings_revision);
+      submittedSettings.current = null;
+    }
+    if (!dirty || (sameSettings(draft, saved) && (!submitted || accepted))) {
+      setDraft(current => sameSettings(current, saved) ? current : {...saved});
+      setVersion(data.settings_revision);
+      setDirty(false);
+    }
+  }, [data.settings_revision, data.pending_settings, data.settings, draft, dirty]);
   function field<K extends keyof Settings>(key: K, value: Settings[K]) {setDraft(v => ({...v, [key]: value})); setDirty(true);}
   function number(key: keyof Settings, label: string, min: number, max: number, step = 1, suffix = '', optional = false) {
     return <label className="field" key={key} htmlFor={key}>{label}<div className="input-unit"><input id={key} type="number" min={min} max={max} step={step} required={!optional}
@@ -183,7 +204,13 @@ function Strategy({data, save, busy}: {data: Snapshot; save: (settings: Settings
       onChange={e => field(key, e.target.value !== '' ? Number(e.target.value) : optional ? null : '')}/><span>{suffix}</span></div></label>;
   }
   const stale = dirty && data.settings_revision !== version;
-  return <form className="strategy-form" onSubmit={async e => {e.preventDefault(); try {await save(draft); setDirty(false);} catch { /* The parent announces server errors; keep edits. */ }}}>
+  return <form className="strategy-form" onSubmit={async e => {
+    e.preventDefault(); submittedSettings.current = draft;
+    try {await save(draft);} catch (error) {
+      if (definitiveRefusal(error)) submittedSettings.current = null;
+      // An uncertain response can still change saved settings; retain newer edits.
+    }
+  }}>
     <section className="panel"><div className="panel-head"><h2>Markets</h2><span className="section-meta">Shared account limits</span></div>
       <fieldset className="market-selection"><legend className="sr-only">Markets to scan</legend>
         {(['SPY', 'QQQ', 'IWM'] as Symbol[]).map(symbol => <label key={symbol}>
@@ -267,6 +294,8 @@ function ActivityLog({data, stale, sound}: {data: Snapshot; stale: boolean; soun
   </section><TradeTable data={data}/></div>;
 }
 
+type PendingRequest = {session: string; kind: string; path: string; method: 'POST' | 'PUT'; body: string};
+
 function App() {
   const [csrf, setCsrf] = useState<string | null>(null), [initializing, setInitializing] = useState(true);
   const health = useEngineHealth(csrf);
@@ -280,11 +309,17 @@ function App() {
   const [connected, setConnected] = useState(false), [message, setMessage] = useState(''), [busy, setBusy] = useState(false);
   const [tick, setTick] = useState(Date.now()), [pendingIds, setPendingIds] = useState<string[]>([]);
   const [flattenBusy, setFlattenBusy] = useState(false);
+  const [missingIds, setMissingIds] = useState<string[]>([]), [retryingIds, setRetryingIds] = useState<string[]>([]);
+  const pendingRequests = useRef(new Map<string, PendingRequest>()), retryInFlight = useRef(new Set<string>());
   const flattenInFlight = useRef(false), sessionRef = useRef(csrf);
   const flattenRequest = useRef<{session: string; id: string} | null>(null);
   sessionRef.current = csrf;
   const announce = useCallback((v: string) => setMessage(v), []);
-  useEffect(() => {setPendingIds([]); setBusy(false); setFlattenBusy(false); flattenInFlight.current = false; flattenRequest.current = null;}, [csrf]);
+  useEffect(() => {
+    setPendingIds([]); setMissingIds([]); setRetryingIds([]); setBusy(false); setFlattenBusy(false);
+    pendingRequests.current.clear(); retryInFlight.current.clear();
+    flattenInFlight.current = false; flattenRequest.current = null;
+  }, [csrf]);
   useEffect(() => {request('/api/session').then(r => setCsrf(r.csrf)).catch(() => {}).finally(() => setInitializing(false));}, []);
   useEffect(() => {const timer = setInterval(() => setTick(Date.now()), 2000); return () => clearInterval(timer);}, []);
   useEffect(() => {
@@ -333,12 +368,19 @@ function App() {
           try {
             const result: Command = await request('/api/commands/' + id, {signal});
             if (result.id !== id || !['queued', 'applied', 'rejected'].includes(result.status)) throw new Error('Invalid acknowledgment');
+            if (!canceled) setMissingIds(ids => ids.includes(id) ? ids.filter(value => value !== id) : ids);
             if (!canceled && result.status !== 'queued') {
               if (flattenRequest.current?.id === id) flattenRequest.current = null;
+              pendingRequests.current.delete(id);
               announce(`${result.status === 'rejected' ? 'Rejected' : 'Engine acknowledged'}: ${result.result}`);
               setPendingIds(ids => ids.filter(value => value !== id));
             } else if (result.status === 'queued') unresolved = true;
-          } catch {unresolved = true; /* Retry uncertain requests independently of the chart stream. */}
+          } catch (error) {
+            unresolved = true;
+            if (!canceled && error instanceof HttpError && error.status === 404) {
+              setMissingIds(ids => ids.includes(id) ? ids : [...ids, id]);
+            }
+          }
         }));
         if (!canceled && unresolved && !warned && performance.now() - started >= 15000) {
           warned = true;
@@ -352,24 +394,52 @@ function App() {
     void poll();
     return () => {canceled = true; clearTimeout(timer); controller?.abort();};
   }, [csrf, pendingIds, announce]);
+  async function retryPending(id: string) {
+    const original = pendingRequests.current.get(id);
+    if (!original || original.session !== csrf || retryInFlight.current.has(id)) return;
+    if (original.kind === 'resume' && flattenRequest.current) return;
+    retryInFlight.current.add(id); setRetryingIds(ids => [...ids, id]);
+    const controller = new AbortController(), timeout = setTimeout(() => controller.abort(), 10000);
+    try {
+      // Preserve identity, payload, and settings revision even if the first request arrives late.
+      await request(original.path, {method:original.method, body:original.body, signal:controller.signal}, original.session);
+      if (sessionRef.current === original.session && pendingRequests.current.has(id)) {
+        setMissingIds(ids => ids.filter(value => value !== id));
+        announce('Original request resent — waiting for engine acknowledgment.');
+      }
+    } catch (error) {
+      if (sessionRef.current === original.session && pendingRequests.current.has(id)) {
+        announce(`${(error as Error).message}. Original request remains unconfirmed; Flatten & pause is available.`);
+      }
+    } finally {
+      clearTimeout(timeout);
+      if (sessionRef.current === original.session) {
+        retryInFlight.current.delete(id); setRetryingIds(ids => ids.filter(value => value !== id));
+      }
+    }
+  }
   async function command(kind: string) {
     const flatten = kind === 'flatten', session = csrf;
     if (!session || (flatten ? flattenInFlight.current : busy || flattenInFlight.current || pendingIds.length > 0)) return;
     if (flatten) {flattenInFlight.current = true; setFlattenBusy(true);} else setBusy(true);
     const id = flatten ? flattenRequest.current?.id ?? requestId() : requestId();
+    const wasPending = pendingIds.includes(id);
     if (flatten) flattenRequest.current = {session, id};
+    const body = JSON.stringify({id, kind});
+    pendingRequests.current.set(id, {session, kind, path:'/api/commands', method:'POST', body});
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), 10000);
     try {
-      await request('/api/commands', {method: 'POST', body: JSON.stringify({id, kind}), signal:controller.signal}, session);
+      await request('/api/commands', {method: 'POST', body, signal:controller.signal}, session);
       if (sessionRef.current === session) {
         setPendingIds(ids => ids.includes(id) ? ids : [...ids, id]);
         setMessage(`${flatten ? 'Flatten & pause' : kind} queued — waiting for the engine.`);
       }
     } catch (e) {
       if (sessionRef.current === session) {
-        if (e instanceof HttpError && [400, 401, 403, 409, 413, 422].includes(e.status)) {
+        if (!wasPending && definitiveRefusal(e)) {
           if (flattenRequest.current?.id === id) flattenRequest.current = null;
+          pendingRequests.current.delete(id);
           setMessage(e.message);
         } else {
           // A lost POST response does not prove rejection; resolve the original ID.
@@ -432,6 +502,16 @@ function App() {
       <p className="session-clock"><span>{new Date(tick).toLocaleDateString('en-US', {timeZone: 'America/New_York', weekday: 'short', month: 'short', day: 'numeric', year: 'numeric'})}</span><time dateTime={new Date(tick).toISOString()}>{clock(new Date(tick).toISOString())} ET</time></p>
     </div>{tab !== 'Experiment' && <div className="bot-controls">{controls}</div>}</div>
     {message && <div className="toast" role="status"><Activity size={17}/><span>{message}</span><button className="text-button" onClick={() => setMessage('')}>Dismiss</button></div>}
+    {missingIds.length > 0 && <section className="panel" aria-label="Unconfirmed requests">
+      <div className="panel-head"><h2>Unconfirmed requests</h2></div>
+      <p className="panel-note">These requests may still arrive. Retry sends the same original request. Flatten & pause remains available.</p>
+      <div className="journal-pagination">{missingIds.map(id => {
+        const original = pendingRequests.current.get(id);
+        if (!original) return null;
+        return <button type="button" key={id} disabled={retryingIds.includes(id) || (original.kind === 'resume' && !!flattenRequest.current)}
+          onClick={() => void retryPending(id)}>Retry {original.kind} request</button>;
+      })}</div>
+    </section>}
     {!data ? <section className="panel empty-state"><RefreshCw size={24}/><p>Loading engine state…</p></section> : tab === 'Experiment' ? <ShadowExperiment data={data.shadow_experiment} connected={connected && !updatesDelayed}/> : <>
       <div className={`status-strip ${engine?.error || stale || !engine?.connected ? 'attention' : ''}`}><div><span className={`status-dot ${paused || stale || !engine?.connected ? 'idle' : ''}`}/><strong>{engineLabel}</strong><span className="status-description">{engineNote}</span></div><span className="small mono">{data.settings.enabled_symbols.join(' / ')} · 0DTE</span></div>
       {data.feed_quality !== 'real' && <div className="feed-notice"><CircleHelp size={15}/><span>{data.feed_quality === 'unconfigured' ? 'Market data is not configured.' : 'Development feed · Indicative or limited coverage. Paper results cannot validate scalping performance.'}</span></div>}
@@ -452,9 +532,11 @@ function App() {
         const session = csrf;
         setBusy(true); const id = requestId();
         const controller = new AbortController(), timeout = setTimeout(() => controller.abort(), 10000);
-        try {await request('/api/settings', {method: 'PUT', body: JSON.stringify({id, expected_version: data.settings_revision, settings}), signal:controller.signal}, session); if (sessionRef.current === session) {setPendingIds(ids => [...ids, id]); announce('Settings queued — waiting for engine validation.');}}
+        const body = JSON.stringify({id, expected_version: data.settings_revision, settings});
+        pendingRequests.current.set(id, {session, kind:'settings', path:'/api/settings', method:'PUT', body});
+        try {await request('/api/settings', {method: 'PUT', body, signal:controller.signal}, session); if (sessionRef.current === session) {setPendingIds(ids => [...ids, id]); announce('Settings queued — waiting for engine validation.');}}
         catch(e) {if (sessionRef.current === session) {
-          if (e instanceof HttpError && [400, 401, 403, 409, 413, 422].includes(e.status)) announce(e.message);
+          if (definitiveRefusal(e)) {pendingRequests.current.delete(id); announce(e.message);}
           else {setPendingIds(ids => [...ids, id]); announce(`${(e as Error).message}. Command outcome unconfirmed; checking acknowledgment.`);}
         } throw e;}
         finally {clearTimeout(timeout); if (sessionRef.current === session) setBusy(false);}
