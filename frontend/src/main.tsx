@@ -283,9 +283,10 @@ function App() {
     let canceled = false, abandoned = false, streamed = false;
     let previous: Snapshot | null = null;
     let retry: ReturnType<typeof setTimeout> | undefined;
+    const bootstrapController = new AbortController();
     const recover = () => {
       if (canceled || abandoned || retry) return;
-      abandoned = true; resetStream(); setConnected(false); events.close();
+      abandoned = true; bootstrapController.abort(); resetStream(); setConnected(false); events.close();
       const delay = Math.max(1000, lastResync.current + 30000 - performance.now());
       retry = setTimeout(() => {
         if (!canceled) {lastResync.current = performance.now(); setStreamEpoch(epoch => epoch + 1);}
@@ -293,21 +294,21 @@ function App() {
     };
     // A complete stream initializer normally wins; avoid downloading the large history twice.
     const bootstrap = setTimeout(() => {
-      if (!canceled && !streamed) request('/api/status').then(r => {
+      if (!canceled && !streamed) request('/api/status', {signal: bootstrapController.signal}).then(r => {
         if (!canceled && !streamed) {setData(r); setReceivedAt(performance.now());}
-      }).catch(e => {if (!canceled) announce(e.message);});
+      }).catch(e => {if (!canceled && !abandoned && e.name !== 'AbortError') announce(e.message);});
     }, 5000);
     setConnected(false);
     const events = new EventSource('/api/events?compact=1&journal_delta=1');
     events.onmessage = event => {
       if (canceled || abandoned) return;
-      try { const snapshot = hydrateSnapshot(JSON.parse(event.data), previous); previous = snapshot; streamed = true; setData(snapshot); setReceivedAt(performance.now()); setConnected(true); observe(snapshot); }
+      try { const snapshot = hydrateSnapshot(JSON.parse(event.data), previous); previous = snapshot; streamed = true; bootstrapController.abort(); setData(snapshot); setReceivedAt(performance.now()); setConnected(true); observe(snapshot); }
       catch { recover(); }
     };
     events.onerror = () => {if (!canceled) {resetStream(); setConnected(false);}};
     events.addEventListener('expired', () => {if (!canceled) {setCsrf(null); setData(null); events.close();}});
     const initializerDeadline = setTimeout(() => {if (!streamed) recover();}, 15000);
-    return () => {canceled = true; clearTimeout(bootstrap); clearTimeout(initializerDeadline); clearTimeout(retry); resetStream(); events.close();};
+    return () => {canceled = true; bootstrapController.abort(); clearTimeout(bootstrap); clearTimeout(initializerDeadline); clearTimeout(retry); resetStream(); events.close();};
   }, [csrf, announce, observe, resetStream, streamEpoch]);
   useEffect(() => {
     if (!pendingId || !data) return;
