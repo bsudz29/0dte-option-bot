@@ -53,3 +53,7 @@ Study capture improvements sort eligible quote demand near ATM and record auxili
 round-trip latency. The 750ms auxiliary timeout is unchanged pending measured evidence.
 New replay uses the same bid-only closing validation as the engine. The previous
 registered runtime remains necessary to reproduce the archived study.
+CI checks the runtime lock export, type-checks storage/body-limit boundaries, and enables
+B/ASYNC lint rules. Two documented engine/feed lint exceptions preserve the registered
+study hash until the isolated engine branch lands. Docker CI builds both architectures,
+then builds the Pi overlay from matching assets and smoke-tests both runtime images.
