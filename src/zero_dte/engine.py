@@ -1064,6 +1064,8 @@ class Engine:
             quote = None
         if p and quote and quote.valid_for_exit and quote.fresh(at, p.settings.quote_max_age_seconds):
             p.last_bid, p.last_quote_at = quote.bid, quote.timestamp
+            if s.error and s.error.endswith(": awaiting fresh executable bid; position remains open"):
+                s.error = None
         limit = p.settings.daily_loss_limit if p else s.settings.daily_loss_limit
         if s.day_pnl <= -limit:
             new_halt = s.halted_date != at.astimezone(ET).date().isoformat()

@@ -104,3 +104,17 @@ async def test_late_sell_fill_after_cancel_never_places_duplicate(tmp_path, cont
     assert len(broker.orders) == 2 and len(store.recent('trades')) == 1
     await restored.reconcile()
     assert len(store.recent('trades')) == 1
+
+
+async def test_fresh_exit_quote_clears_only_the_owned_waiting_error(tmp_path, contract, quote, at):
+    broker = ReplayBroker()
+    engine = Engine(Store(tmp_path), broker)
+    await filled_entry(engine, broker, contract, at)
+    engine.state.flatten_requested = True
+    await engine.manage({}, at)
+    assert 'awaiting fresh' in engine.state.error
+    await engine.manage({contract.symbol:quote}, at + timedelta(seconds=1))
+    assert engine.state.order.side == 'sell' and engine.state.error is None
+    engine.state.error = 'Broker reconciliation required'
+    await engine.manage({contract.symbol:quote}, at + timedelta(seconds=2))
+    assert engine.state.error == 'Broker reconciliation required'
