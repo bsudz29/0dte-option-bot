@@ -14,6 +14,7 @@ test('stream refusal reconnects promptly and optional settings retain normal val
   await page.getByLabel('Maximum daily entries').fill('7');
   await page.getByRole('button', {name:'Save settings',exact:true}).click();
   await expect.poll(async () => (await (await page.request.get('/api/status')).json()).settings.max_entries_per_day).toBe(7);
+  await expect(page.getByText('You have unsaved edits.', {exact:true})).toHaveCount(0);
   await expect(page.getByLabel('Primary market')).toHaveValue('SPY');
   await page.getByLabel('Maximum daily entries').fill('');
   await page.getByRole('button', {name:'Save settings',exact:true}).click();
