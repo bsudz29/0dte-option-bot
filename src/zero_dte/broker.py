@@ -1,11 +1,29 @@
 from __future__ import annotations
 
-from datetime import datetime
+import math
+from datetime import datetime, timedelta
 from typing import Protocol
 
 import httpx
 
-from .models import Order
+from .models import Order, finite_number
+
+
+def definitive_refusal(error: httpx.HTTPStatusError) -> bool:
+    """Only known validation/refusal responses prove this POST was refused."""
+    status = error.response.status_code
+    if status in {400, 401, 403, 404}:
+        return True
+    if status != 422:
+        return False
+    try:
+        raw = error.response.json()
+        message = str(raw.get("message", "")).lower()
+        return (str(raw.get("code")) == "42210000"
+                and not any(word in message for word in ("client_order_id", "duplicate", "already", "pending"))
+                and any(word in message for word in ("must be", "must not", "invalid", "required", "not found")))
+    except (ValueError, AttributeError):
+        return False
 
 
 class Broker(Protocol):
@@ -13,6 +31,8 @@ class Broker(Protocol):
     async def positions(self) -> dict[str, int]: ...
     async def open_orders(self) -> list[Order]: ...
     async def lookup(self, client_id: str) -> Order | None: ...
+    async def lookup_id(self, broker_id: str) -> Order: ...
+    async def closed_orders(self, symbol: str, after: datetime) -> list[Order]: ...
     async def submit(self, order: Order) -> Order: ...
     async def cancel(self, order: Order) -> None: ...
 
@@ -32,6 +52,12 @@ class UnconfiguredBroker:
     async def lookup(self, client_id):
         raise RuntimeError("Paper credentials are not configured")
 
+    async def lookup_id(self, broker_id):
+        raise RuntimeError("Paper credentials are not configured")
+
+    async def closed_orders(self, symbol, after):
+        raise RuntimeError("Paper credentials are not configured")
+
     async def submit(self, order):
         raise RuntimeError("Paper credentials are not configured")
 
@@ -44,11 +70,13 @@ def alpaca_order(raw: dict) -> Order:
     if quantity not in (0, 1):
         raise ValueError("Unexpected fill quantity; manual broker review required")
     return Order(
+        entry_spot=None, replaces=raw.get("replaces"), replaced_by=raw.get("replaced_by"),
         client_id=raw["client_order_id"], symbol=raw["symbol"], side=raw["side"],
-        limit_price=float(raw.get("limit_price") or raw.get("filled_avg_price") or 0.01),
+        limit_price=finite_number(raw.get("limit_price") or raw.get("filled_avg_price") or 0.01),
         status=raw["status"], broker_id=raw["id"], filled_qty=int(quantity),
-        filled_price=float(raw.get("filled_avg_price") or 0),
-        created_at=raw["created_at"], updated_at=raw.get("updated_at") or raw["created_at"],
+        filled_price=finite_number(raw.get("filled_avg_price") or 0),
+        created_at=raw["created_at"],
+        updated_at=raw.get("filled_at") or raw.get("updated_at") or raw["created_at"],
     )
 
 
@@ -61,7 +89,7 @@ class AlpacaPaperBroker:
         self.client = httpx.AsyncClient(
             base_url="https://paper-api.alpaca.markets",
             headers={"APCA-API-KEY-ID": key, "APCA-API-SECRET-KEY": secret},
-            timeout=10, transport=transport,
+            timeout=httpx.Timeout(5.0, connect=3.0), transport=transport,
         )
 
     async def close(self):
@@ -71,8 +99,14 @@ class AlpacaPaperBroker:
         response = await self.client.get("/v2/account")
         response.raise_for_status()
         raw = response.json()
+        buying_power = raw.get("options_buying_power")
+        if buying_power is None or isinstance(buying_power, bool):
+            raise ValueError("Explicit options buying power is required")
+        buying_power = float(buying_power)
+        if not math.isfinite(buying_power) or buying_power < 0:
+            raise ValueError("Options buying power must be finite and nonnegative")
         return {"active": raw.get("status") == "ACTIVE" and not raw.get("trading_blocked", True),
-                "buying_power": float(raw.get("options_buying_power") or raw.get("buying_power") or 0),
+                "buying_power": buying_power,
                 "options_level": int(raw.get("options_trading_level") or 0)}
 
     async def positions(self) -> dict[str, int]:
@@ -89,7 +123,36 @@ class AlpacaPaperBroker:
     async def open_orders(self) -> list[Order]:
         response = await self.client.get("/v2/orders", params={"status": "open", "limit": 500})
         response.raise_for_status()
-        return [alpaca_order(raw) for raw in response.json()]
+        rows = response.json()
+        if len(rows) >= 500:
+            raise ValueError("Open-order history truncated; operator review required")
+        return [alpaca_order(raw) for raw in rows]
+
+    async def closed_orders(self, symbol: str, after: datetime) -> list[Order]:
+        result: dict[str, Order] = {}
+        cursor = after - timedelta(microseconds=1)
+        for _ in range(10):
+            response = await self.client.get("/v2/orders", params={"status": "closed",
+                "symbols": symbol, "after": cursor.isoformat(), "direction": "asc", "limit": 500})
+            response.raise_for_status()
+            rows = response.json()
+            for raw in rows:
+                order = alpaca_order(raw)
+                result[order.client_id] = order
+            if len(rows) < 500:
+                return list(result.values())
+            # Keep the page boundary inclusive. If timestamps cannot advance, fail
+            # closed rather than skip orders sharing a timestamp at the boundary.
+            next_cursor = datetime.fromisoformat(rows[-1]["created_at"]) - timedelta(microseconds=1)
+            if next_cursor <= cursor:
+                raise ValueError("Closed-order pagination did not advance safely")
+            cursor = next_cursor
+        raise ValueError("Closed-order pagination exceeded safe bound")
+
+    async def lookup_id(self, broker_id: str) -> Order:
+        response = await self.client.get(f"/v2/orders/{broker_id}")
+        response.raise_for_status()
+        return alpaca_order(response.json())
 
     async def lookup(self, client_id: str) -> Order | None:
         response = await self.client.get("/v2/orders:by_client_order_id",
@@ -137,6 +200,13 @@ class ReplayBroker:
 
     async def lookup(self, client_id):
         return self.orders.get(client_id)
+
+    async def lookup_id(self, broker_id):
+        return next(o for o in self.orders.values() if o.broker_id == broker_id)
+
+    async def closed_orders(self, symbol, after):
+        return [o for o in self.orders.values()
+                if o.symbol == symbol and o.terminal and o.created_at >= after]
 
     async def submit(self, order):
         if order.client_id not in self.orders:

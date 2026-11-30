@@ -328,8 +328,8 @@ def exit_reason(position: Position, quote: Quote | None, at: datetime, bias: Bia
         position.contract.kind == "put" and bias.direction == "long"
     ):
         return "Opposite bias"
-    if quote is None or not quote.valid or not quote.fresh(at, c.quote_max_age_seconds):
-        return None
+    if quote is None or not quote.valid_for_exit or not quote.fresh(at, c.quote_max_age_seconds):
+        return position.closing_reason
     position.high_bid = max(position.high_bid, quote.bid)
     position.last_bid = quote.bid
     position.last_quote_at = quote.timestamp
@@ -350,4 +350,4 @@ def exit_reason(position: Position, quote: Quote | None, at: datetime, bias: Bia
         return "Trailing stop"
     if c.take_profit_pct is not None and quote.bid >= _price_after_change(position.entry_price, c.take_profit_pct):
         return "Take profit"
-    return None
+    return position.closing_reason

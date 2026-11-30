@@ -78,7 +78,7 @@ class AlpacaData:
 
     async def bars(self, since, at, *, symbol: Symbol = "SPY"):
         # Ten calendar days warm EMA/ATR while memory stays bounded.
-        start = since or at - timedelta(days=10)
+        start = max(since, at - timedelta(days=10)) if since else at - timedelta(days=10)
         result: list[Bar] = []
         params = {"symbols": symbol, "timeframe": "1Min", "start": start.isoformat(),
                   "end": at.isoformat(), "feed": self.stock_feed, "adjustment": "raw",
@@ -328,6 +328,8 @@ class RobinhoodData:
         else:
             await self.start()
         session = self.session
+        if session is None:
+            raise MarketDataError("Market session unavailable", operation=name, category="transport")
         critical = exit_read_active() and not _auxiliary_read.get()
         if critical:
             self._exit_reads += 1
@@ -373,7 +375,7 @@ class RobinhoodData:
 
     async def bars(self, since, at, *, symbol: Symbol = "SPY"):
         # Respect the server's 5000-bar cap: request chunks of <= 2 extended-hours days.
-        start = since or at - timedelta(days=10)
+        start = max(since, at - timedelta(days=10)) if since else at - timedelta(days=10)
         result = []
         while start < at:
             end = min(start + timedelta(days=2), at)
@@ -444,7 +446,7 @@ class RobinhoodData:
                     if ticks["above_tick"] != ticks["below_tick"]:
                         continue
                     result.append(Contract(
-                        symbol=option, underlying=symbol, expiration=day, strike=strike, kind=item["type"],
+                        provider_id=item["id"], symbol=option, underlying=symbol, expiration=day, strike=strike, kind=item["type"],
                         multiplier=int(float(item["trade_value_multiplier"])),
                         tick=float(ticks["below_tick"]),
                         tradable=item["tradability"] == "tradable", known_at=at,
@@ -456,17 +458,25 @@ class RobinhoodData:
                 raise ValueError("Robinhood contract pagination exceeded safe bound")
         return result
 
+    def seed_contract_id(self, contract: Contract):
+        if contract.provider_id:
+            self.ids[contract.symbol] = contract.provider_id
+
     async def quotes(self, symbols):
         missing = [s for s in symbols if s not in self.ids]
-        if missing and _auxiliary_read.get():
+        if missing and (_auxiliary_read.get() or exit_read_active()):
             raise MarketDataError("Optional quote mapping is not ready",
                 operation="get_option_quotes", category="mapping_unavailable")
         if missing:
             # Rebuild mapping after engine restart using OCC strikes from known bot contracts.
+            discovered = set()
             for symbol in missing:
                 underlying = symbol[:-15]
                 if underlying not in SUPPORTED_SYMBOLS:
                     raise ValueError("Unsupported option underlying")
+                if underlying in discovered:
+                    continue
+                discovered.add(underlying)
                 strike = int(symbol[-8:]) / 1000
                 await self.contracts(strike, now_utc(), symbol=underlying)
         ids = {self.ids[s]: s for s in symbols if s in self.ids}

@@ -327,9 +327,8 @@ async def worker(data_dir: Path, stop: asyncio.Event):
                 clock = asyncio.get_running_loop().time()
                 if clock - last_publish >= .5 or not count:
                     at = now_utc()
-                    needed = study.runner.needed_contracts()
                     held = study.runner.held_contracts()
-                    contracts = sorted(held) + sorted(needed - held)
+                    contracts = study.runner.ordered_needed_contracts()
                     current = 0 <= (at - study.last_at).total_seconds() <= 5
                     demand = {"updated_at": at.isoformat(), "contracts": contracts[:256] if current else [],
                               "held": sorted(held), "protocol_id": study.protocol.id}

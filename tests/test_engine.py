@@ -220,7 +220,15 @@ async def test_reconciliation_alerts_once_per_failure_episode(tmp_path, at, monk
         async def quotes(self, *_):
             return {}
     sink = Sink()
+    clock = 0.0
+    original_sleep = asyncio.sleep
+    async def advance(delay):
+        nonlocal clock
+        clock += delay
+        await original_sleep(.001)
     monkeypatch.setattr('zero_dte.engine.now_utc', lambda: at)
+    monkeypatch.setattr('zero_dte.engine.monotonic', lambda: clock)
+    monkeypatch.setattr(asyncio, 'sleep', advance)
     await asyncio.wait_for(run_engine(Store(tmp_path), FailedBroker(), Data(), stop, alerts=sink), 6)
     assert len(sink.messages) == 1
     assert 'reconciliation failed' in sink.messages[0]

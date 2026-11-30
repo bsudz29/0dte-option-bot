@@ -116,7 +116,14 @@ class Store:
     def command(self, identifier: str, kind: str, payload: dict) -> dict:
         stamp = now_utc().isoformat()
         with self.connection() as db:
-            if db.execute("SELECT count(*) FROM commands WHERE status='queued'").fetchone()[0] >= 50:
+            db.execute("BEGIN IMMEDIATE")
+            existing = db.execute("SELECT * FROM commands WHERE id=?", (identifier,)).fetchone()
+            if existing is not None:
+                if existing["kind"] != kind or existing["payload"] != json_text(payload):
+                    raise ValueError("Command identifier already belongs to a different request")
+                return dict(existing)
+            if (kind != "flatten" and db.execute(
+                    "SELECT count(*) FROM commands WHERE status='queued'").fetchone()[0] >= 50):
                 raise ValueError("Command queue full; check engine health")
             db.execute("INSERT OR IGNORE INTO commands VALUES(?,?,?,'queued',NULL,?,?)",
                        (identifier, kind, json_text(payload), stamp, stamp))
@@ -128,8 +135,17 @@ class Store:
     def queued(self) -> list[dict]:
         with self.connection() as db:
             return [dict(r) for r in db.execute(
-                "SELECT * FROM commands WHERE status='queued' ORDER BY created_at LIMIT 20"
+                "SELECT * FROM commands WHERE status='queued' "
+                "ORDER BY CASE WHEN kind='flatten' THEN 0 ELSE 1 END, created_at, rowid LIMIT 20"
             )]
+
+    def resume_predates_flatten(self, identifier: str) -> bool:
+        with self.connection() as db:
+            row = db.execute("SELECT rowid FROM commands WHERE id=?", (identifier,)).fetchone()
+            return bool(row and db.execute(
+                "SELECT 1 FROM commands WHERE kind='flatten' AND rowid>? "
+                "AND status IN ('queued','applied') LIMIT 1", (row[0],),
+            ).fetchone())
 
     def acknowledge(self, identifier: str, result: str, *, rejected: bool = False):
         with self.connection() as db:

@@ -33,6 +33,7 @@ class Login(Model):
 class CommandRequest(Model):
     id: uuid.UUID
     kind: str
+    client_id: str | None = Field(None, min_length=1, max_length=64)
 
 
 class SettingsRequest(Model):
@@ -320,10 +321,13 @@ def create_app(directory: str | Path | None = None, *, password: str | None = No
 
     @app.post("/api/commands", status_code=202, dependencies=[Depends(authenticate)])
     def command(body: CommandRequest):
-        if body.kind not in {"pause", "resume", "flatten"}:
+        if body.kind not in {"pause", "resume", "flatten", "recover_unknown"}:
             raise HTTPException(422, "Unknown command")
+        if (body.kind == "recover_unknown") != (body.client_id is not None):
+            raise HTTPException(422, "Only order recovery requires a client_id")
         try:
-            return store.command(str(body.id), body.kind, {})
+            return store.command(str(body.id), body.kind,
+                                 {"client_id": body.client_id} if body.client_id else {})
         except ValueError as error:
             raise HTTPException(409, str(error)) from error
 

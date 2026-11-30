@@ -1,0 +1,192 @@
+import asyncio
+import uuid
+from datetime import timedelta
+from unittest.mock import AsyncMock
+
+import httpx
+import pytest
+
+from tests.test_engine import filled_entry
+from zero_dte.broker import AlpacaPaperBroker, ReplayBroker, definitive_refusal
+from zero_dte.engine import Engine
+from zero_dte.models import Order
+from zero_dte.storage import Store
+
+
+@pytest.mark.parametrize('value,valid', [(0, True), ('0.00', True), ('200', True),
+    (None, False), ('', False), ('NaN', False), ('inf', False), (-1, False), (True, False)])
+async def test_only_explicit_finite_options_buying_power(value, valid):
+    broker = AlpacaPaperBroker('test', 'test', transport=httpx.MockTransport(lambda _: httpx.Response(
+        200, json={'status': 'ACTIVE', 'options_buying_power': value, 'buying_power': '9999'})))
+    try:
+        if valid:
+            assert (await broker.account())['buying_power'] == float(value)
+        else:
+            with pytest.raises((ValueError, TypeError)):
+                await broker.account()
+    finally:
+        await broker.close()
+
+
+@pytest.mark.parametrize('message,expected', [('limit_price must be positive', True),
+    ('client_order_id must be unique', False), ('unexpected server error', False)])
+def test_422_refusal_requires_validation_evidence(message, expected):
+    response = httpx.Response(422, json={'code':42210000, 'message':message},
+                              request=httpx.Request('POST', 'https://paper-api.alpaca.markets/v2/orders'))
+    assert definitive_refusal(httpx.HTTPStatusError('test', request=response.request, response=response)) == expected
+
+
+async def test_external_close_is_imported_once_and_pauses(tmp_path, contract, at):
+    store, broker = Store(tmp_path), ReplayBroker()
+    engine = Engine(store, broker)
+    await filled_entry(engine, broker, contract, at)
+    order = Order(client_id='external', symbol=contract.symbol, side='sell', limit_price=.60,
+                  created_at=at + timedelta(seconds=1), updated_at=at + timedelta(seconds=1))
+    await broker.submit(order)
+    broker.fill(order.client_id, .60, at + timedelta(seconds=1))
+    await engine.reconcile()
+    assert engine.state.position is None and engine.state.realized == 9.94
+    assert engine.state.paused and 'externally' in engine.state.pause_reason
+    assert store.recent('trades')[0]['payload']['reason'] == 'External/broker close reconciled'
+    await engine.reconcile()
+    assert len(store.recent('trades')) == 1
+
+
+async def test_confirmed_flat_without_fill_blocks_conflicting_sell(tmp_path, contract, at, quote):
+    broker = ReplayBroker()
+    engine = Engine(Store(tmp_path), broker)
+    await filled_entry(engine, broker, contract, at)
+    broker.held.clear()
+    with pytest.raises(RuntimeError, match='positions differ'):
+        await engine.reconcile()
+    engine.state.flatten_requested = True
+    await engine.manage({contract.symbol:quote}, at)
+    assert len(broker.orders) == 1 and engine.state.position
+
+
+async def test_unknown_needs_explicit_matching_recovery_and_remains_paused(tmp_path, contract, at):
+    broker = ReplayBroker()
+    engine = Engine(Store(tmp_path), broker)
+    await engine.place(contract, 'buy', .5, at, 'entry')
+    identifier = engine.state.order.client_id
+    engine.state.order.status = 'unknown'
+    broker.orders.clear()
+    with pytest.raises(RuntimeError):
+        await engine.reconcile()
+    assert engine.state.order
+    with pytest.raises(ValueError):
+        await engine.recover_unknown('different-id')
+    await engine.recover_unknown(identifier)
+    assert engine.state.order is None and engine.state.paused
+    assert engine.store.recent('events')[0]['kind'] == 'unknown_order_recovered'
+
+
+async def test_stale_background_snapshot_cannot_clear_new_intent(tmp_path, contract, at):
+    broker = ReplayBroker()
+    engine = Engine(Store(tmp_path), broker)
+    snapshot = await engine.observe_broker()
+    await engine.place(contract, 'buy', .5, at, 'entry')
+    assert await engine.apply_broker_observation(snapshot) is False
+    assert engine.state.order is not None
+
+
+def test_emergency_queue_priority_idempotence_and_stale_resume(tmp_path):
+    store = Store(tmp_path)
+    resume = str(uuid.uuid4())
+    store.command(resume, 'resume', {})
+    for _ in range(49):
+        store.command(str(uuid.uuid4()), 'pause', {})
+    assert store.command(resume, 'resume', {})['id'] == resume
+    flatten = str(uuid.uuid4())
+    store.command(flatten, 'flatten', {})
+    assert store.queued()[0]['id'] == flatten
+    assert store.resume_predates_flatten(resume)
+    with pytest.raises(ValueError, match='queue full'):
+        store.command(str(uuid.uuid4()), 'pause', {})
+
+
+async def test_slow_reconciliation_does_not_block_exit_management(tmp_path, contract, at, quote, monkeypatch):
+    import zero_dte.engine as module
+    broker, store, stop = ReplayBroker(), Store(tmp_path), asyncio.Event()
+    setup = Engine(store, broker)
+    await filled_entry(setup, broker, contract, at)
+    setup.state.flatten_requested = True
+    setup.persist()
+    started = asyncio.Event()
+    async def slow_positions():
+        started.set()
+        await asyncio.Future()
+    broker.positions = slow_positions
+    class Data:
+        name, quality = 'test', 'real'
+        reads = 0
+        async def bars(self, *args):
+            return []
+        async def quotes(self, symbols):
+            self.reads += 1
+            if self.reads > 2:
+                current = next(o for o in broker.orders.values() if o.side == 'sell')
+                broker.fill(current.client_id, .49, at)
+                stop.set()
+            return {contract.symbol: quote}
+    provider = Data()
+    original_sleep = asyncio.sleep
+    async def fast_sleep(_):
+        await original_sleep(.001)
+    monkeypatch.setattr(module.asyncio, 'sleep', fast_sleep)
+    monkeypatch.setattr(module, 'now_utc', lambda:at)
+    monkeypatch.setattr('zero_dte.feed_recovery.now_utc', lambda:at)
+    # Position is still managed even though the initial reconciliation cannot finish.
+    result = await asyncio.wait_for(module.run_engine(store, broker, provider, stop), 2)
+    assert started.is_set() and provider.reads >= 3
+    assert result.state.position is None
+
+
+async def test_history_failure_keeps_confirmed_flat_sell_guard(tmp_path, contract, quote, at):
+    broker = ReplayBroker()
+    engine = Engine(Store(tmp_path), broker)
+    await filled_entry(engine, broker, contract, at)
+    broker.held.clear()
+    broker.closed_orders = AsyncMock(side_effect=httpx.ReadTimeout('unavailable'))
+    with pytest.raises(RuntimeError):
+        await engine.reconcile()
+    engine.state.flatten_requested = True
+    await engine.manage({contract.symbol:quote}, at)
+    assert engine.state.order is None
+    assert engine.state.position and engine.confirmed_broker_flat
+    restored = Engine(engine.store, broker)
+    await restored.manage({contract.symbol:quote}, at)
+    assert restored.state.order is None and restored.confirmed_broker_flat
+
+
+async def test_refusal_evidence_survives_failed_lookup(tmp_path, contract, at):
+    class Refused(ReplayBroker):
+        async def submit(self, order):
+            response = httpx.Response(422, json={'code':42210000, 'message':'limit_price must be positive'},
+                request=httpx.Request('POST', 'https://paper-api.alpaca.markets/v2/orders'))
+            response.raise_for_status()
+        async def lookup(self, client_id):
+            raise httpx.ReadTimeout('lookup unavailable')
+    broker, store = Refused(), Store(tmp_path)
+    engine = Engine(store, broker)
+    with pytest.raises(httpx.ReadTimeout):
+        await engine.place(contract, 'buy', .5, at, 'entry')
+    restored = Engine(store, broker)
+    assert restored.state.order.definitive_refusal
+    broker.lookup = AsyncMock(return_value=None)
+    await restored.reconcile()
+    assert restored.state.order is None and restored.state.paused
+
+
+async def test_replacement_chain_is_followed_with_identity_validation(tmp_path, contract, at):
+    broker = ReplayBroker()
+    engine = Engine(Store(tmp_path), broker)
+    await engine.place(contract, 'buy', .5, at, 'entry')
+    old = engine.state.order
+    old.broker_id, old.status, old.replaced_by = 'old', 'replaced', 'new'
+    replacement = old.model_copy(update={'client_id':'replacement', 'broker_id':'new',
+        'replaces':'old','replaced_by':None,'status':'new'})
+    broker.orders[replacement.client_id] = replacement
+    await engine.poll_order(at)
+    assert engine.state.order.client_id == 'replacement'
+    assert engine.state.order.reason == 'entry'

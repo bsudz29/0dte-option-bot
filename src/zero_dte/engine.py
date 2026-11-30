@@ -3,18 +3,20 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import math
 import os
 import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from time import monotonic
+from types import SimpleNamespace
 
 import httpx
 
 from .alerts import WebhookAlerts
-from .broker import Broker
+from .broker import Broker, definitive_refusal
 from .diagnostic_events import DiagnosticEvents
-from .feed_recovery import failure_category, read_exit_quotes
+from .feed_recovery import failure_category, probe_backup_feed, read_exit_quotes
 from .greeks import estimate_greeks
 from .indicator import BiasIndicator
 from .models import (
@@ -40,6 +42,7 @@ from .models import (
 from .rules import (
     ET,
     buffered_exit_limit,
+    eligible_contracts,
     entry_alignment,
     entry_block,
     evaluate_contracts,
@@ -146,12 +149,18 @@ class MinuteCoordinator:
 
 class Engine:
     def __init__(self, store: Store, broker: Broker, *, allow_indicative: bool = False,
-                 alerts: WebhookAlerts | None = None, diagnostic_events: DiagnosticEvents | None = None):
+                 alerts: WebhookAlerts | None = None, diagnostic_events: DiagnosticEvents | None = None,
+                 stop: asyncio.Event | None = None):
         self.store, self.broker = store, broker
         self.alerts = alerts
         self.diagnostic_events = diagnostic_events
         self._pending_trade: dict | None = None
+        self.stop = stop
+        self.confirmed_broker_flat = False
+        self.retry_verified = None
+        self.retry_needs_reconcile = False
         self.state, raw = store.load()
+        self.confirmed_broker_flat = bool(self.state.position and self.state.position.broker_flat_confirmed)
         self.state.alert_status = AlertStatus()
         self.state.entry_diagnostics_health = {"queued": 0, "failed": 0, "dropped": 0}
         self.refresh_alert_status()
@@ -334,46 +343,142 @@ class Engine:
                 if s.pause_reason == "Daily loss limit":
                     s.pause_reason = "Daily halt ended; resume to enable entries"
 
-    async def reconcile(self):
+    def broker_token(self):
+        s = self.state
+        return (s.position.contract.symbol if s.position else None,
+                s.position.entry_time if s.position else None,
+                s.order.client_id if s.order else None,
+                s.order.status if s.order else None, s.realized)
+
+    async def observe_order(self, client_id):
+        observed = await self.broker.lookup(client_id)
+        if observed and observed.client_id != client_id:
+            raise RuntimeError("Broker returned a different client order ID")
+        for _ in range(5):
+            if observed is None or observed.status != "replaced" or not observed.replaced_by:
+                return observed
+            replacement = await self.broker.lookup_id(observed.replaced_by)
+            if (replacement.symbol != observed.symbol or replacement.side != observed.side
+                    or not observed.broker_id or replacement.replaces != observed.broker_id):
+                raise RuntimeError("Replacement order identity is inconsistent")
+            observed = replacement
+        raise RuntimeError("Replacement order chain exceeds safety bound")
+
+    async def observe_broker(self, *, lookup_order=True, include_history=True):
+        """Read-only observation; only the engine loop applies the returned snapshot."""
+        token = self.broker_token()
+        order = self.state.order.model_copy(deep=True) if self.state.order else None
+        position = self.state.position.model_copy(deep=True) if self.state.position else None
+        observed = await self.observe_order(order.client_id) if order and lookup_order else None
+        positions = await self.broker.positions()
+        open_orders = await self.broker.open_orders()
+        closed = []
+        if include_history and position and position.contract.symbol not in positions and not open_orders:
+            try:
+                async with asyncio.timeout(2):
+                    closed = await self.broker.closed_orders(position.contract.symbol, position.entry_time)
+            except (httpx.HTTPError, TimeoutError, ValueError):
+                # Preserve confirmed-flat exposure evidence even when history is
+                # unavailable. The mismatch remains unresolved; no price is guessed.
+                closed = []
+        return token, observed, positions, open_orders, closed, lookup_order
+
+    async def apply_broker_observation(self, snapshot):
+        token, observed, positions, open_orders, closed, lookup_order = snapshot
+        if token != self.broker_token():
+            return False
         s = self.state
         s.reconciled = False
-        if s.order:
-            observed = await self.broker.lookup(s.order.client_id)
+        if s.position:
+            symbol = s.position.contract.symbol
+            self.confirmed_broker_flat = (positions.get(symbol, 0) == 0
+                                         and not any(o.symbol == symbol for o in open_orders))
+            s.position.broker_flat_confirmed = self.confirmed_broker_flat
+            self.persist()
+        if s.order and lookup_order:
             if observed:
-                observed.reason, observed.signal_id = s.order.reason, s.order.signal_id
-                observed.entry_spot = s.order.entry_spot
-                observed.entry_research = s.order.entry_research
-                observed.execution_quote = s.order.execution_quote
+                if observed.symbol != s.order.symbol or observed.side != s.order.side:
+                    raise RuntimeError("Broker order identity mismatch")
+                for name in ("reason", "signal_id", "entry_spot", "entry_research", "execution_quote"):
+                    setattr(observed, name, getattr(s.order, name))
                 s.order = observed
                 self.apply_order(observed)
-            elif s.order.status == "intent":
-                if s.order.side == "buy":
-                    # A process may have stopped during POST. Absence from one lookup
-                    # does not prove that the broker never accepted this client ID.
-                    s.order.status = "unknown"
-                    s.paused = True
-                    s.pause_reason = "Unresolved entry intent; broker reconciliation required"
-                    self.persist()
-                    raise RuntimeError(s.pause_reason)
+            elif s.order.definitive_refusal:
+                s.order.status = "rejected"
+                self.apply_order(s.order)
+            elif s.order.status == "intent" and s.order.side == "sell":
+                # Retrying this exact durable client ID cannot create a new intent.
                 await self.submit_intent()
+                return False
             else:
-                raise RuntimeError("Order outcome unknown; entries blocked pending broker reconciliation")
-        positions = await self.broker.positions()
+                s.order.status = "unknown"
+                s.order.unknown_since = s.order.unknown_since or now_utc()
+                s.paused = True
+                s.pause_reason = "Unresolved entry intent; broker reconciliation required" if (
+                    s.order.side == "buy") else "Unresolved closing intent; broker reconciliation required"
+                self.persist()
+                raise RuntimeError(s.pause_reason)
+        if s.order and s.order.status in {"stopped", "suspended", "done_for_day", "replaced"}:
+            s.paused = True
+            raise RuntimeError(f"Broker order {s.order.status}; operator review required")
         expected = {s.position.contract.symbol: 1} if s.position else {}
         if positions != expected:
-            raise RuntimeError("Broker positions differ from the bot ledger; review paper account")
-        open_orders = await self.broker.open_orders()
+            p = s.position
+            candidates = [o for o in closed if p and o.symbol == p.contract.symbol
+                          and o.side == "sell" and o.terminal and o.filled_qty == 1
+                          and o.filled_price > 0 and o.updated_at >= p.entry_time]
+            if p and not positions and not open_orders and not s.order and len(candidates) == 1:
+                imported = candidates[0].model_copy(update={"reason": "External/broker close reconciled"})
+                s.paused = True
+                s.pause_reason = "Position closed externally and imported; review before resuming"
+                self.apply_order(imported)
+                self.record_diagnostic("external_close_imported", {
+                    "client_id": imported.client_id, "broker_id": imported.broker_id,
+                    "fees": "estimated from pinned position settings"})
+            else:
+                raise RuntimeError("Broker positions differ from the bot ledger; review paper account")
         expected_orders = {s.order.client_id} if s.order and not s.order.terminal else set()
         if {o.client_id for o in open_orders} != expected_orders:
             raise RuntimeError("Untracked broker orders exist; use a dedicated paper account")
         s.reconciled = True
-        s.error = None
+        if s.position and not open_orders:
+            self.retry_verified = (s.position.entry_time, s.position.exit_rejections)
+        if s.error and not s.error.startswith(("Primary exit quotes unavailable", "Exit quote feeds unavailable",
+                                              "Closing order rejected")):
+            s.error = None
+        self.persist()
+        return True
+
+    async def reconcile(self):
+        self.state.reconciled = False
+        async with asyncio.timeout(6):
+            return await self.apply_broker_observation(await self.observe_broker())
+
+    async def recover_unknown(self, client_id: str):
+        s = self.state
+        s.paused = True
+        s.pause_reason = "Order recovery; review before resuming"
+        self.persist()
+        if not s.order or s.order.client_id != client_id or s.order.status != "unknown":
+            raise ValueError("Recovery requires the current unknown client ID")
+        async with asyncio.timeout(6):
+            observed = await self.broker.lookup(client_id)
+            positions = await self.broker.positions()
+            orders = await self.broker.open_orders()
+            # A second lookup closes the observation window without ever submitting.
+            confirmed = await self.broker.lookup(client_id)
+        if observed or confirmed or orders or positions != ({s.position.contract.symbol: 1} if s.position else {}):
+            raise ValueError("Broker evidence does not permit clearing this intent")
+        self.record_diagnostic("unknown_order_recovered", {"client_id": client_id,
+                               "action": "operator verified absence; entries remain paused"})
+        s.order, s.order_contract = None, None
+        s.reconciled = False
         self.persist()
 
     def apply_order(self, order: Order):
         s = self.state
         if order.filled_qty == 1:
-            if order.filled_price <= 0:
+            if not math.isfinite(order.filled_price) or order.filled_price <= 0:
                 raise RuntimeError("Filled order has no valid fill price")
             if order.side == "buy":
                 if not s.position:
@@ -387,6 +492,7 @@ class Engine:
                         entry_spot=order.entry_spot,
                         entry_research=order.entry_research,
                     )
+                    self.confirmed_broker_flat = False
                     s.realized = money(s.realized - s.position.entry_fee)
                     s.entries_today += 1
                     s.last_entry_at = order.updated_at
@@ -402,6 +508,8 @@ class Engine:
                 if new_fill:
                     self.notify(message)
             elif s.position:
+                if order.symbol != s.position.contract.symbol:
+                    raise RuntimeError("Closing fill does not match held contract")
                 p = s.position
                 fee = p.settings.estimated_fee_per_side
                 pnl = money((order.filled_price - p.entry_price) * 100 - p.entry_fee - fee)
@@ -411,6 +519,7 @@ class Engine:
                     "entry_time": p.entry_time.isoformat(), "exit_time": order.updated_at.isoformat(),
                     "entry_price": p.entry_price, "exit_price": order.filled_price, "qty": 1,
                     "pnl": pnl, "fees": money(p.entry_fee + fee), "reason": order.reason,
+                    "broker_order_id": order.broker_id, "fees_basis": "estimated",
                     "config_version": p.config_version, "settings": p.settings.model_dump(),
                     "provider": s.provider, "feed_quality": s.feed_quality,
                     "entry_quote": p.entry_quote.model_dump(mode="json") if p.entry_quote else None,
@@ -425,6 +534,7 @@ class Engine:
                 self.notify(message)
             return
         if order.terminal:
+            notify_rejection = False
             self.record_diagnostic("order_terminal", order.model_dump(mode="json"))
             if order.side == "buy":
                 market = self.market(s.order_contract.underlying) if s.order_contract else None
@@ -441,13 +551,33 @@ class Engine:
                       and signal and signal.id == order.signal_id and signal.attempts < 2):
                     signal.retry_pending = True
                     market.previous_qualifying = False
+            elif order.status == "rejected" and s.position:
+                p = s.position
+                p.closing_reason = p.closing_reason or order.reason
+                p.exit_rejections += 1
+                self.retry_needs_reconcile = True
+                self.retry_verified = None
+                p.next_exit_retry_at = max(order.created_at, order.updated_at, s.heartbeat or order.updated_at) + timedelta(
+                    seconds=min(15, 2 ** min(p.exit_rejections, 4)))
+                s.paused, s.reconciled = True, False
+                s.pause_reason = "Closing order rejected; entries paused"
+                s.error = "Closing order rejected; broker-checked retry pending"
+                if p.exit_rejections == 1:
+                    notify_rejection = True
             s.order, s.order_contract = None, None
             self.persist()
+            if notify_rejection:
+                self.notify("PAPER closing order rejected; entries paused, bounded retries active.")
 
     async def submit_intent(self):
         s = self.state
         order = s.order
         if order is None:
+            return
+        if order.side == "buy" and self.stop is not None and self.stop.is_set():
+            # No POST has started for this durable intent: local cancellation is certain.
+            order.status = "canceled"
+            self.apply_order(order)
             return
         try:
             result = await self.broker.submit(order)
@@ -460,6 +590,9 @@ class Engine:
         except httpx.HTTPStatusError as error:
             # A failed lookup (or a crash during it) cannot prove the POST failed.
             order.status = "unknown"
+            order.unknown_since = order.unknown_since or now_utc()
+            order.definitive_refusal = definitive_refusal(error)
+            order.broker_error = f"Broker HTTP {error.response.status_code} on order submission"
             s.reconciled = False
             self.persist()
             found = await self.broker.lookup(order.client_id)
@@ -470,8 +603,7 @@ class Engine:
                 found.execution_quote = order.execution_quote
                 s.order = found
                 self.apply_order(found)
-            elif (400 <= error.response.status_code < 500
-                  and error.response.status_code not in {408, 409, 422, 429}):
+            elif order.definitive_refusal:
                 order.status = "rejected"
                 self.apply_order(order)
             else:
@@ -479,6 +611,7 @@ class Engine:
                 raise
         except (httpx.TransportError, TimeoutError):
             order.status = "unknown"
+            order.unknown_since = order.unknown_since or now_utc()
             s.reconciled = False
             raise
         finally:
@@ -509,14 +642,25 @@ class Engine:
         await self.submit_intent()
 
     async def poll_order(self, at: datetime):
+        if self.state.order:
+            client_id = self.state.order.client_id
+            order = await self.observe_order(client_id)
+            await self.apply_order_observation(client_id, order, at)
+
+    async def apply_order_observation(self, client_id, order, at: datetime, *, cancel=True):
         s = self.state
-        if not s.order:
+        if not s.order or s.order.client_id != client_id:
             return
-        order = await self.broker.lookup(s.order.client_id)
         if order is None:
+            if s.order.definitive_refusal:
+                s.order.status = "rejected"
+                self.apply_order(s.order)
+                return
             s.reconciled = False
             s.error = "Broker order not yet found; outcome unresolved"
             return
+        if order.symbol != s.order.symbol or order.side != s.order.side:
+            raise RuntimeError("Broker order identity mismatch")
         order.reason, order.signal_id = s.order.reason, s.order.signal_id
         order.entry_spot = s.order.entry_spot
         order.entry_research = s.order.entry_research
@@ -525,10 +669,17 @@ class Engine:
         self.apply_order(order)
         if not s.order:
             return
+        if s.order.status in {"stopped", "suspended", "done_for_day", "replaced"}:
+            s.paused, s.reconciled = True, False
+            s.error = f"Broker order {s.order.status}; reconciliation required"
+            return
         age = (at - order.created_at).total_seconds()
         # Never replace until cancellation/fill is observed terminal on a later lookup.
         if age >= (5 if order.side == "buy" else 3) or (s.flatten_requested and order.side == "buy"):
-            await self.broker.cancel(order)
+            if cancel:
+                await self.broker.cancel(order)
+            else:
+                return order.model_copy(deep=True)
 
     def activate_pending(self):
         s = self.state
@@ -573,7 +724,11 @@ class Engine:
                     s.paused, s.pause_reason = True, "Paused by operator"
                 elif kind == "flatten":
                     s.paused, s.pause_reason, s.flatten_requested = True, "Flatten requested", True
+                elif kind == "recover_unknown":
+                    await self.recover_unknown(json.loads(command["payload"])["client_id"])
                 elif kind == "resume":
+                    if self.store.resume_predates_flatten(command["id"]):
+                        raise ValueError("Resume predates emergency Flatten; submit a new Resume after review")
                     if (os.getenv("PI_LOW_MEMORY", "true").lower() == "true"
                         and self.store.active_jobs()):
                         raise ValueError("Finish or cancel the Pi backtest before resuming trading")
@@ -600,7 +755,7 @@ class Engine:
                 s.applied_commands = dict(list(s.applied_commands.items())[-50:])
                 self.persist()
                 self.store.acknowledge(command["id"], result)
-            except (ValueError, KeyError) as error:
+            except (ValueError, KeyError, RuntimeError, httpx.HTTPError, TimeoutError) as error:
                 self.store.acknowledge(command["id"], str(error), rejected=True)
 
     async def on_bar(self, bar: Bar, at: datetime, contracts: list[Contract],
@@ -715,9 +870,13 @@ class Engine:
             self.evaluate_setup(setup, at, [], {})
             self.entry_decision(setup, at, "discovery", "unavailable", market.skip_reason)
             return
+        if self.stop is not None and self.stop.is_set():
+            return None
         if quote_loader is not None:
             try:
-                quotes = await quote_loader([contract.symbol for contract in contracts])
+                eligible = eligible_contracts(contracts, direction=setup.direction, spot=bar.close,
+                                              at=at, state=s, symbol=bar.symbol)
+                quotes = await quote_loader([contract.symbol for contract in eligible]) if eligible else {}
             except Exception:
                 self.entry_decision(setup, now_utc(), "quote_fetch", "unavailable",
                                     "Provider quote request failed")
@@ -890,17 +1049,18 @@ class Engine:
         self.entry_decision(setup, now_utc() if live else at, "submission", "submitted",
                             "Entry intent submitted; see broker order outcome", contract.symbol)
 
-    async def manage(self, quotes: dict[str, Quote], at: datetime):
+    async def manage(self, quotes: dict[str, Quote], at: datetime, *, poll=True):
         s = self.state
         self.roll_session(at)
-        await self.poll_order(at)
+        if poll:
+            await self.poll_order(at)
         p = s.position
         quote = quotes.get(p.contract.symbol) if p else None
         if quote and quote.quality != "real" and not self.allow_indicative:
             # Defense in depth: indicative books cannot mark real-feed positions,
             # arm trailing stops, consume loss budget, or price closing orders.
             quote = None
-        if p and quote and quote.valid and quote.fresh(at, p.settings.quote_max_age_seconds):
+        if p and quote and quote.valid_for_exit and quote.fresh(at, p.settings.quote_max_age_seconds):
             p.last_bid, p.last_quote_at = quote.bid, quote.timestamp
         limit = p.settings.daily_loss_limit if p else s.settings.daily_loss_limit
         if s.day_pnl <= -limit:
@@ -915,8 +1075,28 @@ class Engine:
         if p:
             reason = exit_reason(p, quote, at, self.market(p.contract.underlying).bias, flatten=s.flatten_requested,
                                  daily_halt=s.halted_date == s.session_date)
-            if reason and not s.order:
-                if quote is None or not quote.valid or not quote.fresh(
+            if reason:
+                priority = {"Flatten requested": 0, "Daily loss limit": 1, "Session cutoff": 2}
+                if (p.closing_reason is None
+                    or priority.get(reason, 99) < priority.get(p.closing_reason, 99)):
+                    p.closing_reason = reason
+                reason = p.closing_reason
+                self.persist()
+            if reason and not s.order and not self.confirmed_broker_flat:
+                if p.next_exit_retry_at is not None:
+                    if at < p.next_exit_retry_at:
+                        return
+                    if poll:
+                        async with asyncio.timeout(6):
+                            positions = await self.broker.positions()
+                            orders = await self.broker.open_orders()
+                        if positions == {p.contract.symbol: 1} and not orders:
+                            self.retry_verified = (p.entry_time, p.exit_rejections)
+                    if self.retry_verified != (p.entry_time, p.exit_rejections):
+                        s.reconciled = False
+                        s.error = "Closing retry awaiting matching broker exposure and no open orders"
+                        return
+                if quote is None or not quote.valid_for_exit or not quote.fresh(
                     at, p.settings.quote_max_age_seconds
                 ):
                     s.error = f"{reason}: awaiting fresh executable bid; position remains open"
@@ -941,6 +1121,8 @@ class MarketPoll:
     last_bars_bucket: int | None = None
     bar_arrived_mono: float | None = None
     last_contracts: datetime | None = None
+    contracts_retry_at: datetime | None = None
+    contracts_distance: float | None = None
     last_live: datetime | None = None
     revision: int = 0
     distance: float | None = None
@@ -952,21 +1134,60 @@ async def run_engine(store: Store, broker: Broker, provider, stop: asyncio.Event
     async with DiagnosticEvents(store) as diagnostic_events, LiveShadowTap(
         store.directory, shadow_enabled
     ) as shadow:
-        return await _run_engine(store, broker, provider, stop,
-                                 diagnostic_events=diagnostic_events, shadow=shadow, **kwargs)
+        background_tasks = set()
+        try:
+            return await _run_engine(store, broker, provider, stop,
+                diagnostic_events=diagnostic_events, shadow=shadow,
+                background_tasks=background_tasks, **kwargs)
+        finally:
+            for task in background_tasks:
+                task.cancel()
+            await asyncio.gather(*background_tasks, return_exceptions=True)
 
 
 async def _run_engine(store: Store, broker: Broker, provider, stop: asyncio.Event,
                      *, fallback=None, allow_indicative=False, bar_request_timeout_seconds=45,
                      exit_quote_timeout_seconds=3.0, fallback_quote_timeout_seconds=3.0,
                      alerts: WebhookAlerts | None = None, diagnostic_events: DiagnosticEvents,
-                     shadow: LiveShadowTap):
+                     shadow: LiveShadowTap, background_tasks: set):
+    def launch(coroutine):
+        task = asyncio.create_task(coroutine)
+        background_tasks.add(task)
+        task.add_done_callback(background_tasks.discard)
+        return task
+
     engine = Engine(store, broker, allow_indicative=allow_indicative, alerts=alerts,
-                    diagnostic_events=diagnostic_events)
+                    diagnostic_events=diagnostic_events, stop=stop)
     s = engine.state
     s.provider, s.feed_quality = provider.name, provider.quality
     polls: dict[Symbol, MarketPoll] = {}
-    last_reconcile = now_utc() - timedelta(days=1)
+    reconcile_task = None
+    poll_task = None
+    cancel_task = None
+    next_reconcile = 0.0
+    quote_task = None
+    quote_cache = {}
+    quote_key = None
+    mapping_task = None
+    mapping_retry_at = 0.0
+    backup_task = None
+    next_backup_probe = 0.0
+    backup_alerted = False
+    reconcile_failures = 0
+
+    async def observe_bounded():
+        async with asyncio.timeout(6):
+            return await engine.observe_broker(lookup_order=False,
+                include_history=engine.confirmed_broker_flat)
+
+    async def poll_bounded(identifier):
+        async with asyncio.timeout(5):
+            return identifier, await engine.observe_order(identifier)
+
+    async def cancel_bounded(order):
+        async with asyncio.timeout(5):
+            await broker.cancel(order)
+
     shutdown_deadline = None
     last_prune_mono = monotonic()
     coordinator = MinuteCoordinator()
@@ -1001,26 +1222,130 @@ async def _run_engine(store: Store, broker: Broker, provider, stop: asyncio.Even
             engine.persist()
         try:
             await engine.commands(at)
-            if (at - last_reconcile).total_seconds() >= 15 or not s.reconciled:
+            if cancel_task is not None and cancel_task.done():
                 try:
-                    await engine.reconcile()
-                    reconciliation_alerted = False
+                    cancel_task.result()
+                except Exception as error:
+                    engine.record_diagnostic("order_cancel_failure", {"category": failure_category(error)})
+                cancel_task = None
+            if poll_task is not None and poll_task.done():
+                try:
+                    identifier, observed = poll_task.result()
+                    cancel = await engine.apply_order_observation(identifier, observed, now_utc(), cancel=False)
+                    if cancel is not None and cancel_task is None:
+                        cancel_task = launch(cancel_bounded(cancel))
                 except Exception as error:
                     s.reconciled = False
-                    s.error = f"{type(error).__name__}: broker reconciliation required"
-                    log.error("Broker reconciliation failed (%s)", type(error).__name__)
+                    engine.record_diagnostic("order_poll_failure", {"category": failure_category(error)})
+                poll_task = None
+            if reconcile_task is not None and reconcile_task.done():
+                try:
+                    applied = await engine.apply_broker_observation(reconcile_task.result())
+                    reconciliation_alerted = False
+                    reconcile_failures = 0
+                    next_reconcile = monotonic() + (15 if applied else .5)
+                except Exception as error:
+                    s.reconciled = False
+                    if not s.error or not s.error.startswith(("Primary exit quotes", "Exit quote feeds")):
+                        s.error = f"{type(error).__name__}: broker reconciliation required"
+                    reconcile_failures += 1
+                    next_reconcile = monotonic() + min(15, 2 ** min(reconcile_failures, 4))
+                    engine.record_diagnostic("reconciliation_failure", {"category": failure_category(error)})
                     if not reconciliation_alerted:
-                        engine.notify("PAPER broker reconciliation failed; entries blocked. "
-                                      "Review the dashboard and paper account.")
+                        engine.notify("PAPER broker reconciliation failed; entries blocked. Review paper account.")
                         reconciliation_alerted = True
-                last_reconcile = at
+                reconcile_task = None
+            if engine.retry_needs_reconcile:
+                next_reconcile = min(next_reconcile, monotonic())
+                engine.retry_needs_reconcile = False
+            # Reconciliation reads positions/history only; the order poll owns
+            # client-ID lookups so a slow positions request cannot starve fills.
+            if reconcile_task is None and monotonic() >= next_reconcile:
+                reconcile_task = launch(observe_bounded())
+            if poll_task is None and cancel_task is None and s.order:
+                poll_task = launch(poll_bounded(s.order.client_id))
             shadow.control(engine)
             # Existing exposure always gets the first quote read of the loop.
             quotes = {}
+            if mapping_task is not None and mapping_task.done():
+                try:
+                    held_symbol, found = mapping_task.result()
+                    if s.position and s.position.contract.symbol == held_symbol:
+                        match = next((c for c in found if c.symbol == held_symbol), None)
+                        if match and match.provider_id:
+                            s.position.contract.provider_id = match.provider_id
+                except Exception as error:
+                    engine.record_diagnostic("held_mapping_failure", {"category": failure_category(error)})
+                mapping_task = None
+                mapping_retry_at = monotonic() + 5
+            if hasattr(provider, "seed_contract_id"):
+                for contract in (s.position.contract if s.position else None, s.order_contract):
+                    if contract:
+                        provider.seed_contract_id(contract)
+                if (s.position and not s.position.contract.provider_id and mapping_task is None
+                        and monotonic() >= mapping_retry_at):
+                    held = s.position.contract.model_copy(deep=True)
+                    async def warm_mapping(contract=held):
+                        async with asyncio.timeout(30):
+                            found = await provider.contracts(contract.strike, now_utc(),
+                                                             symbol=contract.underlying)
+                        return contract.symbol, found
+                    mapping_task = launch(warm_mapping())
+            if backup_task is not None and backup_task.done():
+                status, error = backup_task.result()
+                s.backup_feed_status, s.backup_feed_error = status, error
+                s.backup_feed_checked_at = now_utc()
+                if status == "degraded" and not backup_alerted:
+                    engine.notify(f"PAPER backup option feed unavailable: {error}. Closing management remains enabled.")
+                    backup_alerted = True
+                elif status == "healthy":
+                    backup_alerted = False
+                backup_task = None
+                next_backup_probe = monotonic() + 600
+            if fallback is None:
+                s.backup_feed_status = "disabled"
+            elif not s.position and backup_task is None:
+                known = next((c.symbol for poll in polls.values() for c in poll.contracts), None)
+                if known and (monotonic() >= next_backup_probe or s.backup_feed_status == "unknown"):
+                    backup_task = launch(probe_backup_feed(fallback, known))
+            if quote_task is not None and quote_task.done():
+                try:
+                    key, found, quote_error, original_error, diagnostics = quote_task.result()
+                    current_key = (s.position.contract.symbol, s.position.entry_time) if s.position else None
+                    if current_key == key:
+                        quote_key, quote_cache = key, found
+                        if s.error == original_error or (s.error and s.error.startswith(
+                                ("Primary exit quotes unavailable", "Exit quote feeds unavailable"))):
+                            s.error = quote_error
+                        for kind, detail in diagnostics:
+                            engine.record_diagnostic(kind, detail)
+                except Exception as error:
+                    engine.record_diagnostic("exit_quote_failure", {"category": failure_category(error)})
+                quote_task = None
             if s.position:
-                quotes = await read_exit_quotes(engine, read_quotes, fallback, shadow,
-                    primary_timeout=exit_quote_timeout_seconds, fallback_timeout=fallback_quote_timeout_seconds)
-            await engine.manage(quotes, now_utc())
+                current_key = (s.position.contract.symbol, s.position.entry_time)
+                if quote_key == current_key:
+                    quotes = quote_cache
+                if quote_task is None:
+                    held = s.position.model_copy(deep=True)
+                    original_error = s.error
+                    async def collect_exit_quotes(position=held, prior_error=original_error):
+                        diagnostics = []
+                        proxy = SimpleNamespace(state=SimpleNamespace(position=position, error=prior_error),
+                            allow_indicative=engine.allow_indicative,
+                            record_diagnostic=lambda event_kind, event_detail: diagnostics.append((event_kind, event_detail)))
+                        found = await read_exit_quotes(proxy, read_quotes, fallback, shadow,
+                            primary_timeout=exit_quote_timeout_seconds,
+                            fallback_timeout=fallback_quote_timeout_seconds)
+                        return ((position.contract.symbol, position.entry_time), found,
+                                proxy.state.error, prior_error, diagnostics)
+                    quote_task = launch(collect_exit_quotes())
+            try:
+                await engine.manage(quotes, now_utc(), poll=False)
+            except Exception as error:
+                s.reconciled = False
+                s.error = f"{type(error).__name__}: order management requires reconciliation"
+                engine.record_diagnostic("order_management_failure", {"category": failure_category(error)})
             enabled = s.settings.enabled_symbols
             bar_requests = []
             for symbol in list(polls):
@@ -1068,7 +1393,7 @@ async def _run_engine(store: Store, broker: Broker, provider, stop: asyncio.Even
                     if (shutdown_deadline is None and live_session and poll.live_task is None
                         and hasattr(provider, "spot_quote")
                         and (poll.last_live is None or (at-poll.last_live).total_seconds() >= 2)):
-                        poll.live_task = asyncio.create_task(asyncio.wait_for(
+                        poll.live_task = launch(asyncio.wait_for(
                             provider.spot_quote(**kwargs), timeout=30))
                         poll.last_live = at
                     if poll.contracts_task and poll.contracts_task.done():
@@ -1076,9 +1401,15 @@ async def _run_engine(store: Store, broker: Broker, provider, stop: asyncio.Even
                             found = poll.contracts_task.result()
                             if poll.distance == s.settings.max_strike_distance_pct:
                                 poll.contracts = [c for c in found if c.underlying == symbol]
+                                poll.last_contracts = now_utc()
+                                poll.contracts_distance = poll.distance
+                                poll.contracts_retry_at = None
                                 store.record("contracts", {"known_at": now_utc().isoformat(),
                                     "symbol": symbol, "max_distance_pct": poll.distance,
                                     "contracts": [c.model_dump(mode="json") for c in poll.contracts]})
+                        except Exception:
+                            poll.contracts_retry_at = now_utc() + timedelta(seconds=5)
+                            raise
                         finally:
                             poll.contracts_task = None
                     if poll.bars_task and poll.bars_task.done():
@@ -1089,27 +1420,31 @@ async def _run_engine(store: Store, broker: Broker, provider, stop: asyncio.Even
                             market.market_data_received_at = now_utc()
                             market.market_connected, market.market_error = True, None
                             s.connected = any(engine.market(ticker).market_connected for ticker in enabled)
-                            if bars:
-                                if ((poll.last_contracts is None
+                            spot_bar = bars[-1] if bars else market.last_bar
+                            if (spot_bar and not s.position and not stop.is_set() and poll.contracts_task is None
+                                and (poll.contracts_retry_at is None or at >= poll.contracts_retry_at)
+                                and (poll.last_contracts is None
                                      or (at-poll.last_contracts).total_seconds() >= 60
-                                     or poll.distance != s.settings.max_strike_distance_pct)
-                                    and not s.position and poll.contracts_task is None):
-                                    poll.distance = s.settings.max_strike_distance_pct
-                                    poll.contracts_task = asyncio.create_task(read_contracts(
-                                        bars[-1].close, at, poll.distance, kwargs))
-                                    poll.last_contracts = at
+                                     or poll.contracts_distance != s.settings.max_strike_distance_pct)):
+                                poll.distance = s.settings.max_strike_distance_pct
+                                poll.contracts_task = launch(asyncio.wait_for(read_contracts(
+                                    spot_bar.close, at, poll.distance, kwargs), timeout=30))
+                            if bars:
                                 completed = [bar for bar in bars if bar.available_at <= now_utc()]
                                 for index, bar in enumerate(completed):
                                     setup = await engine.on_bar(
                                         bar, now_utc(), poll.contracts, {},
-                                        entries=index == len(completed)-1, defer_entry=True)
+                                        entries=(not stop.is_set() and poll.last_contracts is not None
+                                                 and poll.contracts_distance == s.settings.max_strike_distance_pct
+                                                 and index == len(completed)-1),
+                                        defer_entry=True)
                                     if index == len(completed)-1 and market.last_bar is bar:
                                         arrival = poll.bar_arrived_mono
                                         expires = monotonic() + max(0, MAX_SETUP_AGE_SECONDS -
                                             (now_utc() - bar.available_at).total_seconds())
                                         coordinator.offer(bar, setup, s.settings_revision,
                                             arrival if arrival is not None else monotonic(), expires_at=expires)
-                                await engine.manage({}, now_utc())
+                                await engine.manage(quotes, now_utc(), poll=False)
                         finally:
                             poll.bars_task = None
                     bucket = bar_poll_bucket(at.timestamp())
@@ -1127,10 +1462,10 @@ async def _run_engine(store: Store, broker: Broker, provider, stop: asyncio.Even
             # Launch the due watchlist reads as one batch, after per-market processing.
             # Slow requests stay independent; existing exposure was managed first.
             launch_at = now_utc()
-            for symbol, poll, kwargs, bucket in bar_requests:
+            for symbol, poll, kwargs, _bucket in bar_requests:
                 market = engine.market(symbol)
                 poll.bar_arrived_mono = None
-                poll.bars_task = asyncio.create_task(read_bars(poll,
+                poll.bars_task = launch(read_bars(poll,
                     market.last_bar.timestamp if market.last_bar else None, launch_at, kwargs))
                 poll.revision = s.settings_revision
                 market.market_data_requested_at = poll.last_bars = launch_at
@@ -1140,8 +1475,13 @@ async def _run_engine(store: Store, broker: Broker, provider, stop: asyncio.Even
                 engine.defer_late_setup(setup, now_utc())
             coordinator.late_setups.clear()
             coordinator.late.clear()
+            if stop.is_set():
+                coordinator.batches.clear()
             for setups in coordinator.ready(monotonic(), enabled, s.settings_revision):
-                if setups:
+                setups = [setup for setup in setups if (
+                    polls[setup.bar.symbol].last_contracts is not None
+                    and polls[setup.bar.symbol].contracts_distance == s.settings.max_strike_distance_pct)]
+                if setups and not stop.is_set():
                     await engine.enter_setups(setups, now_utc(),
                         {symbol: poll.contracts for symbol, poll in polls.items()}, {},
                         quote_loader=read_quotes)
@@ -1171,9 +1511,13 @@ async def _run_engine(store: Store, broker: Broker, provider, stop: asyncio.Even
             store.prune()
             last_prune_mono = now_mono
         shadow.schedule(provider, deadline_seconds=coordinator.sleep_seconds(monotonic()))
-        await asyncio.sleep(coordinator.sleep_seconds(monotonic()))
+        delay = coordinator.sleep_seconds(monotonic())
+        if s.order and s.order.side == "sell":
+            delay = min(delay, .5)
+        await asyncio.sleep(delay)
     tasks = [task for poll in polls.values()
              for task in (poll.bars_task, poll.contracts_task, poll.live_task) if task]
+    tasks.extend(task for task in (reconcile_task, poll_task, cancel_task, mapping_task, backup_task, quote_task) if task is not None)
     for task in tasks:
         task.cancel()
     await asyncio.gather(*tasks, return_exceptions=True)

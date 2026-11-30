@@ -349,8 +349,21 @@ class PairedShadowRunner:
                     result.update(c.symbol for c in self._eligible(arm, setup, self.observed_at))
         return result
 
-    def _real_book(self, quote: Quote | None, at: datetime) -> bool:
-        return bool(quote and quote.quality == "real" and quote.valid
+    def ordered_needed_contracts(self) -> list[str]:
+        held = self.held_contracts()
+        distances = {}
+        if self.active and self.observed_at:
+            for arm in self.arms.values():
+                for setup in arm.pending:
+                    for contract in self._eligible(arm, setup, self.observed_at):
+                        distance = abs(contract.strike / setup.bar.close - 1)
+                        distances[contract.symbol] = min(distances.get(contract.symbol, float("inf")), distance)
+        return sorted(held) + sorted(self.needed_contracts() - held,
+                                     key=lambda symbol: (distances.get(symbol, float("inf")), symbol))
+
+    def _real_book(self, quote: Quote | None, at: datetime, *, for_exit=False) -> bool:
+        return bool(quote and quote.quality == "real"
+                    and (quote.valid_for_exit if for_exit else quote.valid)
                     and quote.fresh(at, self.protocol.baseline.quote_max_age_seconds))
 
     def _coverage(self, arm: Arm, setup: EntrySetup, books: dict[str, Quote], at: datetime) -> bool:
@@ -484,14 +497,14 @@ class PairedShadowRunner:
     def _held_quote_coverage(self, at: datetime):
         if self.active:
             for symbol in self.held_contracts():
-                if not self._real_book(self.quotes.get(symbol), at):
+                if not self._real_book(self.quotes.get(symbol), at, for_exit=True):
                     self.active.reasons.add("Held contract or working order lacked a fresh executable quote")
 
     async def _manage(self, arm: Arm, packet: ShadowPacket, updates: dict[str, Quote]):
         at = packet.observed_at
         engine, s = arm.engine, arm.engine.state
         order = s.order
-        if order and (quote := updates.get(order.symbol)) and self._real_book(quote, at):
+        if order and (quote := updates.get(order.symbol)) and self._real_book(quote, at, for_exit=order.side == "sell"):
             limit_at = order.created_at + timedelta(milliseconds=self.protocol.latency_ms)
             working = arm.broker.orders.get(order.client_id)
             if working and not working.terminal and at >= limit_at and quote.timestamp >= limit_at:
@@ -501,7 +514,7 @@ class PairedShadowRunner:
                     arm.broker.fill(order.client_id, fill, at)
         asset = s.position.contract.symbol if s.position else (order.symbol if order else None)
         book = self.quotes.get(asset)
-        valid = self._real_book(book, at)
+        valid = self._real_book(book, at, for_exit=bool(s.position or (order and order.side == "sell")))
         if asset and valid:
             if s.position or (order and arm.broker.orders[order.client_id].filled_qty):
                 engine.peak_bid = max(engine.peak_bid, book.bid)

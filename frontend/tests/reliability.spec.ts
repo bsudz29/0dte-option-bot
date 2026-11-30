@@ -1,0 +1,21 @@
+import { test, expect } from '@playwright/test';
+
+test('stream refusal reconnects promptly and optional settings retain normal validation', async ({page}) => {
+  let refused = false;
+  await page.route('**/api/events?*', async route => {
+    if (!refused) {refused = true; return route.fulfill({status:429,json:{detail:'Too many dashboard connections'}});}
+    return route.continue();
+  });
+  await page.goto('/');
+  await page.getByLabel('Dashboard password').fill('browser-test-password');
+  await page.getByRole('button', {name:'Open trading desk'}).click();
+  await expect(page.getByText('Desk connected')).toBeVisible({timeout:10000});
+  await page.getByRole('button', {name:'Strategy',exact:true}).click();
+  await page.getByLabel('Maximum daily entries').fill('7');
+  await page.getByRole('button', {name:'Save settings',exact:true}).click();
+  await expect.poll(async () => (await (await page.request.get('/api/status')).json()).settings.max_entries_per_day).toBe(7);
+  await expect(page.getByLabel('Primary market')).toHaveValue('SPY');
+  await page.getByLabel('Maximum daily entries').fill('');
+  await page.getByRole('button', {name:'Save settings',exact:true}).click();
+  await expect.poll(async () => (await (await page.request.get('/api/status')).json()).settings.max_entries_per_day).toBeNull();
+});

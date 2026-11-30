@@ -125,6 +125,7 @@ class Bar(Model):
 
 
 class Contract(Model):
+    provider_id: str | None = None
     symbol: str
     underlying: Symbol = "SPY"
     expiration: date
@@ -165,7 +166,13 @@ class Quote(Model):
 
     @property
     def valid(self) -> bool:
-        return self.ask >= self.bid > 0 and self.bid_size > 0 and self.ask_size > 0
+        return (math.isfinite(self.bid) and math.isfinite(self.ask)
+                and self.ask >= self.bid > 0 and self.bid_size > 0 and self.ask_size > 0)
+
+    @property
+    def valid_for_exit(self) -> bool:
+        return (math.isfinite(self.bid) and math.isfinite(self.ask) and self.bid > 0
+                and self.bid_size > 0 and (self.ask == 0 or self.ask >= self.bid))
 
 
 class SpotQuote(Model):
@@ -284,6 +291,11 @@ class EntryResearch(Model):
 
 
 class Order(Model):
+    definitive_refusal: bool = False
+    unknown_since: datetime | None = None
+    broker_error: str | None = None
+    replaces: str | None = None
+    replaced_by: str | None = None
     client_id: str
     symbol: str
     side: Literal["buy", "sell"]
@@ -306,6 +318,10 @@ class Order(Model):
 
 
 class Position(Model):
+    broker_flat_confirmed: bool = False
+    closing_reason: str | None = None
+    exit_rejections: int = 0
+    next_exit_retry_at: datetime | None = None
     entry_quote: Quote | None = None
     contract: Contract
     entry_price: float
@@ -350,6 +366,9 @@ class MarketState(Model):
 
 
 class EngineState(MarketState):
+    backup_feed_status: Literal["unknown", "healthy", "degraded", "disabled"] = "unknown"
+    backup_feed_error: str | None = None
+    backup_feed_checked_at: datetime | None = None
     entry_diagnostics_health: dict[str, int] = Field(default_factory=lambda: {"queued": 0, "failed": 0, "dropped": 0})
     alert_status: AlertStatus = Field(default_factory=AlertStatus)
     notification_events: list[NotificationEvent] = Field(default_factory=list, max_length=100)

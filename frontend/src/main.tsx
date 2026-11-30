@@ -449,7 +449,7 @@ function App() {
     const id = flatten ? flattenRequest.current?.id ?? requestId() : requestId();
     const wasPending = pendingIds.includes(id);
     if (flatten) flattenRequest.current = {session, id};
-    const body = JSON.stringify({id, kind});
+    const body = JSON.stringify({id, kind, ...(kind === 'recover_unknown' ? {client_id:data?.order?.client_id} : {})});
     pendingRequests.current.set(id, {session, kind, path:'/api/commands', method:'POST', body});
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), 10000);
@@ -540,6 +540,7 @@ function App() {
     {!data ? <section className="panel empty-state"><RefreshCw size={24}/><p>Loading engine state…</p></section> : tab === 'Experiment' ? <ShadowExperiment data={data.shadow_experiment} connected={connected && !updatesDelayed}/> : <>
       <div className={`status-strip ${engine?.error || stale || !engine?.connected ? 'attention' : ''}`}><div><span className={`status-dot ${paused || stale || !engine?.connected ? 'idle' : ''}`}/><strong>{engineLabel}</strong><span className="status-description">{engineNote}</span></div><span className="small mono">{data.settings.enabled_symbols.join(' / ')} · 0DTE</span></div>
       {data.feed_quality !== 'real' && <div className="feed-notice"><CircleHelp size={15}/><span>{data.feed_quality === 'unconfigured' ? 'Market data is not configured.' : 'Development feed · Indicative or limited coverage. Paper results cannot validate scalping performance.'}</span></div>}
+      {data.order?.status === 'unknown' && data.order.client_id && <section className="panel"><h2>Unresolved broker order</h2><p>Recovery checks broker orders and exposure before clearing a missing intent. Entries stay paused; this does not cancel a broker order.</p><button disabled={busy || pendingIds.length > 0} onClick={() => void command('recover_unknown')}>Check and recover unknown order</button></section>}
       {data.backup_feed_status === 'degraded' && <div className="feed-notice" role="status">Backup option quotes unavailable: {data.backup_feed_error || 'Check backup-feed access.'} Existing positions remain managed.</div>}
       {tab === 'Overview' && !stale && connected && data.alert_status?.status === 'degraded' && <div className="feed-notice"><span>Webhook delivery is degraded.</span><button className="text-button" onClick={() => setTab('Activity')}>View delivery status</button></div>}
       {tab === 'Overview' ? (() => {

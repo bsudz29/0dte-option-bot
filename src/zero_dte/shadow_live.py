@@ -7,6 +7,7 @@ import json
 from datetime import datetime, timedelta
 from functools import wraps
 from pathlib import Path
+from time import monotonic
 
 from .feed_recovery import RECOVERY_POLICY, failure_category
 from .market import auxiliary_data_read
@@ -113,9 +114,10 @@ class LiveShadowTap:
             self.contract_hashes[symbol] = digest
 
     @optional_observation
-    def quotes(self, requested, quotes, at=None):
+    def quotes(self, requested, quotes, at=None, *, round_trip_seconds=None):
         self.emit("quotes", {"requested": list(requested),
-                             "quotes": {key: q.model_dump(mode="json") for key, q in quotes.items()}}, at=at)
+                             "quotes": {key: q.model_dump(mode="json") for key, q in quotes.items()},
+                             "round_trip_seconds": round_trip_seconds}, at=at)
 
     @optional_observation
     def tick(self, at):
@@ -141,6 +143,7 @@ class LiveShadowTap:
             return
 
         async def collect():
+            started = monotonic()
             try:
                 now = now_utc()
                 # Disk reads occur after primary trading work and off its event loop.
@@ -154,14 +157,15 @@ class LiveShadowTap:
                 remaining = RECOVERY_POLICY["auxiliary_quote_batch_size"] - len(first)
                 selected = first + rotated[:remaining]
                 self.rotation += remaining
+                started = monotonic()
                 with auxiliary_data_read():
                     async with asyncio.timeout(RECOVERY_POLICY["auxiliary_quote_timeout_seconds"]):
                         quotes = await provider.quotes(selected)
-                self.quotes(selected, quotes, now_utc())
+                self.quotes(selected, quotes, now_utc(), round_trip_seconds=monotonic() - started)
             except asyncio.CancelledError:
                 raise
             except Exception as error:
                 self.emit("gap", {"reason": "auxiliary quote collection unavailable",
-                    "category": failure_category(error)})
+                    "category": failure_category(error), "round_trip_seconds": monotonic() - started})
 
         self.aux_task = asyncio.create_task(collect(), name="shadow-extra-quotes")

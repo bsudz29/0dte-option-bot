@@ -149,7 +149,11 @@ export function EntryActivity({data}: {data: Snapshot}) {
     <div className="panel-note">Latest 100 entry records. The engine keeps a shared history of about 5,000 events.</div>
   </section><section className="panel"><h2>Operational diagnostics</h2>
     {!(data.operational_events?.length) ? <p>No operational diagnostics recorded.</p> :
-      <ol>{data.operational_events.map(event => <li key={event.id}><strong>{event.kind.replaceAll('_', ' ')}</strong> · <time>{stamp(event.created_at)}</time><pre>{JSON.stringify(event.payload, null, 2)}</pre></li>)}</ol>}
+      <ol>{data.operational_events.map(event => {
+        const detail = event.payload && typeof event.payload === 'object' ? event.payload as Record<string, unknown> : {};
+        const description = [detail.symbol, detail.reason ?? detail.category ?? detail.status].filter(value => typeof value === 'string').join(' · ');
+        return <li key={event.id}><strong>{event.kind.replaceAll('_', ' ')}</strong> · <time>{stamp(event.created_at)}</time>{description && <p>{description}</p>}</li>;
+      })}</ol>}
   </section></>;
 }
 
