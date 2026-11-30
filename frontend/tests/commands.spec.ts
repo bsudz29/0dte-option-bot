@@ -351,6 +351,8 @@ test('withdrawing settings clears their submission marker and preserves later ed
     return route.continue();
   });
   await signIn(page);
+  const initial = await (await page.request.get('/api/status')).json();
+  try {
   await page.getByRole('button', {name:'Strategy', exact:true}).click();
   await page.getByLabel('Maximum position premium').fill('55');
   await page.getByRole('button', {name:'Save settings', exact:true}).click();
@@ -366,4 +368,12 @@ test('withdrawing settings clears their submission marker and preserves later ed
   await expect(page.getByText('Settings changed in another session. Reset edits to load the latest version.')).toBeVisible();
   await expect(page.getByLabel('Maximum position premium')).toHaveValue('56');
   await expect(page.getByRole('button', {name:'Save settings', exact:true})).toBeDisabled();
+  } finally {
+    const session = await (await page.request.get('/api/session')).json();
+    const current = await (await page.request.get('/api/status')).json();
+    await page.request.put('/api/settings', {headers:{'X-CSRF-Token':session.csrf},data:{
+      id:crypto.randomUUID(),expected_version:current.settings_revision,settings:initial.settings,
+    }});
+    await expect.poll(async () => (await (await page.request.get('/api/status')).json()).settings.max_premium).toBe(initial.settings.max_premium);
+  }
 });
