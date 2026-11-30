@@ -1,6 +1,6 @@
 """Bound request bodies before downstream JSON parsing, including chunked uploads."""
 
-from starlette.responses import PlainTextResponse
+from starlette.responses import JSONResponse
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 MAX_REQUEST_BODY_BYTES = 16 * 1024
@@ -20,7 +20,9 @@ class RequestBodyLimitMiddleware:
                 return
             chunk = message.get("body", b"")
             if len(body) + len(chunk) > self.max_bytes:
-                return await PlainTextResponse("Request too large", status_code=413)(
+                return await JSONResponse({"detail": "Request too large"}, status_code=413,
+                    headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff",
+                             "X-Frame-Options": "DENY"})(
                     scope, receive, send
                 )
             body.extend(chunk)

@@ -183,11 +183,12 @@ function sameSettings(a: Settings, b: Settings) {
     (Object.keys(a) as (keyof Settings)[]).every(key => JSON.stringify(a[key]) === JSON.stringify(b[key]));
 }
 
-function Strategy({data, save, busy}: {data: Snapshot; save: (settings: Settings) => Promise<void>; busy: boolean}) {
+function Strategy({data, save, busy, withdrawal}: {withdrawal: number; data: Snapshot; save: (settings: Settings) => Promise<void>; busy: boolean}) {
   const [draft, setDraft] = useState<Settings>(() => ({...(data.pending_settings || data.settings)}));
   const [dirty, setDirty] = useState(false);
   const [version, setVersion] = useState(data.settings_revision);
   const submittedSettings = useRef<Settings | null>(null);
+  useEffect(() => {submittedSettings.current = null;}, [withdrawal]);
   useEffect(() => {
     const saved = data.pending_settings || data.settings;
     const submitted = submittedSettings.current;
@@ -227,7 +228,7 @@ function Strategy({data, save, busy}: {data: Snapshot; save: (settings: Settings
               if (!enabled.includes(draft.symbol)) field('symbol', enabled[0]);
             }}/><span><strong>{symbol}</strong><span>{{SPY: 'S&P 500', QQQ: 'Nasdaq-100', IWM: 'Russell 2000'}[symbol]}</span></span>
         </label>)}
-      </fieldset><div className="panel-note">One shared budget, daily loss limit, and open position across all enabled markets.</div>
+      </fieldset><label className="field">Primary market<select aria-label="Primary market" value={draft.symbol} onChange={e => field('symbol', e.target.value as Symbol)}>{draft.enabled_symbols.map(symbol => <option key={symbol}>{symbol}</option>)}</select></label><div className="panel-note">One shared budget, daily loss limit, and open position across all enabled markets.</div>
     </section>
     <section className="panel"><div className="panel-head"><h2>Entry trigger</h2><span className="section-meta">Active config v{data.config_version}</span></div>
       <fieldset className="preset-grid"><legend className="sr-only">Entry preset</legend>{presets.map(p => <label key={p.id} className={`preset ${draft.entry_preset === p.id ? 'selected' : ''}`}>
@@ -237,6 +238,7 @@ function Strategy({data, save, busy}: {data: Snapshot; save: (settings: Settings
       <div className="alignment-setting"><label className="check-field"><input type="checkbox" aria-describedby="session-pivot-hint" checked={draft.require_session_pivots} onChange={e => field('require_session_pivots', e.target.checked)}/>Require current-session pivots</label><p id="session-pivot-hint">Entries wait for two confirmed pivot highs and two confirmed lows whose full confirmation windows fall in this session. This filter can run independently of trend alignment.</p></div>
     </section><div className="settings-grid"><section className="panel"><div className="panel-head"><h2>Position & daily risk</h2></div><div className="fields">
       {number('max_premium', 'Maximum position premium', 1, 200, .01, '$')}{number('daily_loss_limit', 'Daily loss trigger', 1, 200, .01, '$')}
+      {number('max_entries_per_day', 'Maximum daily entries', 1, 50, 1, '', true)}
       {number('cooldown_minutes', 'Entry cooldown', 0, 60, 1, 'min')}
     </div><div className="panel-note">One contract at a time · {draft.max_entries_per_day == null ? "Unlimited daily entries" : `${draft.max_entries_per_day} daily entries`} · Daily loss trigger applies</div></section>
     <section className="panel"><div className="panel-head"><h2>Exit rules</h2></div><div className="fields">
@@ -320,7 +322,9 @@ function App() {
   const flattenRequest = useRef<{session: string; id: string} | null>(null);
   sessionRef.current = csrf;
   const announce = useCallback((v: string) => setMessage(v), []);
-  const finishPending = useCallback((id: string) => {
+  const [settingsWithdrawal, setSettingsWithdrawal] = useState(0);
+  const finishPending = useCallback((id: string, withdrawn = false) => {
+    if (withdrawn && pendingRequests.current.get(id)?.kind === 'settings') setSettingsWithdrawal(n => n + 1);
     if (flattenRequest.current?.id === id) flattenRequest.current = null;
     pendingRequests.current.delete(id);
     setMissingIds(ids => ids.includes(id) ? ids.filter(value => value !== id) : ids);
@@ -360,7 +364,7 @@ function App() {
       try { const snapshot = hydrateSnapshot(JSON.parse(event.data), previous); previous = snapshot; streamed = true; bootstrapController.abort(); setData(snapshot); setReceivedAt(performance.now()); setConnected(true); observe(snapshot); }
       catch { recover(); }
     };
-    events.onerror = () => {if (!canceled) {resetStream(); setConnected(false);}};
+    events.onerror = () => {if (!canceled) {announce('Dashboard stream interrupted; reconnecting.'); recover();}};
     events.addEventListener('expired', () => {if (!canceled) {setCsrf(null); setData(null); events.close();}});
     const initializerDeadline = setTimeout(() => {if (!streamed) recover();}, 15000);
     return () => {canceled = true; bootstrapController.abort(); clearTimeout(bootstrap); clearTimeout(initializerDeadline); clearTimeout(retry); resetStream(); events.close();};
@@ -382,7 +386,7 @@ function App() {
             if (result.id !== id || !['queued', 'applied', 'rejected'].includes(result.status)) throw new Error('Invalid acknowledgment');
             setMissingIds(ids => ids.includes(id) ? ids.filter(value => value !== id) : ids);
             if (result.status !== 'queued') {
-              finishPending(id);
+              finishPending(id, result.kind === 'withdrawn');
               announce(acknowledgmentMessage(result));
             } else if (result.status === 'queued') unresolved = true;
           } catch (error) {
@@ -422,7 +426,7 @@ function App() {
       if (sessionRef.current === original.session && pendingRequests.current.has(id)) {
         setMissingIds(ids => ids.filter(value => value !== id));
         if (result.status !== 'queued') {
-          finishPending(id); announce(acknowledgmentMessage(result));
+          finishPending(id, result.kind === 'withdrawn'); announce(acknowledgmentMessage(result));
         } else announce(action === 'withdraw'
           ? 'Request was already accepted and may still apply; waiting for engine acknowledgment.'
           : 'Original request resent — waiting for engine acknowledgment.');
@@ -536,6 +540,7 @@ function App() {
     {!data ? <section className="panel empty-state"><RefreshCw size={24}/><p>Loading engine state…</p></section> : tab === 'Experiment' ? <ShadowExperiment data={data.shadow_experiment} connected={connected && !updatesDelayed}/> : <>
       <div className={`status-strip ${engine?.error || stale || !engine?.connected ? 'attention' : ''}`}><div><span className={`status-dot ${paused || stale || !engine?.connected ? 'idle' : ''}`}/><strong>{engineLabel}</strong><span className="status-description">{engineNote}</span></div><span className="small mono">{data.settings.enabled_symbols.join(' / ')} · 0DTE</span></div>
       {data.feed_quality !== 'real' && <div className="feed-notice"><CircleHelp size={15}/><span>{data.feed_quality === 'unconfigured' ? 'Market data is not configured.' : 'Development feed · Indicative or limited coverage. Paper results cannot validate scalping performance.'}</span></div>}
+      {data.backup_feed_status === 'degraded' && <div className="feed-notice" role="status">Backup option quotes unavailable: {data.backup_feed_error || 'Check backup-feed access.'} Existing positions remain managed.</div>}
       {tab === 'Overview' && !stale && connected && data.alert_status?.status === 'degraded' && <div className="feed-notice"><span>Webhook delivery is degraded.</span><button className="text-button" onClick={() => setTab('Activity')}>View delivery status</button></div>}
       {tab === 'Overview' ? (() => {
         const symbol = data.settings.enabled_symbols.includes(selectedSymbol) ? selectedSymbol : data.settings.symbol;
@@ -549,7 +554,7 @@ function App() {
           {market.market_error && <p className="market-error">{symbol} · {market.market_error}</p>}
           <Overview data={{...data, ...market, settings: {...data.settings, symbol}}}/>
         </>;
-      })() : tab === 'Strategy' ? <Strategy data={data} busy={busy || flattenBusy || pendingIds.length > 0} save={async settings => {
+      })() : tab === 'Strategy' ? <Strategy data={data} withdrawal={settingsWithdrawal} busy={busy || flattenBusy || pendingIds.length > 0} save={async settings => {
         const session = csrf;
         setBusy(true); const id = requestId();
         const controller = new AbortController(), timeout = setTimeout(() => controller.abort(), 10000);

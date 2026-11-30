@@ -136,6 +136,10 @@ export type ShadowSnapshot = {
     no_worse_max_drawdown: boolean | null};
 };
 export type Snapshot = {
+  backup_feed_status?: 'unknown' | 'healthy' | 'degraded' | 'disabled';
+  backup_feed_error?: string | null;
+  backup_feed_checked_at?: string | null;
+  operational_events?: ActivityEvent[];
   shadow_experiment: ShadowSnapshot;
   markets: Record<Symbol, MarketSnapshot>;
   server_time: string; alert_status: AlertStatus; notification_events: NotificationEvent[];

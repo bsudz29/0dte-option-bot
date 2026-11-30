@@ -74,13 +74,23 @@ class Store:
             row = db.execute("SELECT payload, indicator FROM state WHERE id=1").fetchone()
         if row is None:
             return EngineState(), {}
-        payload = json.loads(row["payload"])
+        return self._state(row["payload"]), json.loads(row["indicator"])
+
+    def load_state(self) -> EngineState:
+        """Load the ledger without decoding the separate indicator history."""
+        with self.connection() as db:
+            row = db.execute("SELECT payload FROM state WHERE id=1").fetchone()
+        return self._state(row["payload"]) if row else EngineState()
+
+    @staticmethod
+    def _state(raw: str) -> EngineState:
+        payload = json.loads(raw)
         if "entry_policy_version" not in payload:
             payload["entry_policy_version"] = 0
             # A pre-update position was entered with the original policy. Retain that audit fact.
             if payload.get("position"):
                 payload["position"]["settings"].setdefault("require_alignment", False)
-        return EngineState.model_validate(payload), json.loads(row["indicator"])
+        return EngineState.model_validate(payload)
 
     def save(self, state: EngineState, indicator: dict, *, trade: dict | None = None):
         stamp = now_utc().isoformat()
@@ -131,7 +141,8 @@ class Store:
         if table not in {"commands", "events", "trades", "jobs"}:
             raise ValueError("Invalid table")
         with self.connection() as db:
-            rows = db.execute(f"SELECT * FROM {table} ORDER BY created_at DESC LIMIT ?",
+            order = "id DESC" if table == "events" else "created_at DESC, rowid DESC"
+            rows = db.execute(f"SELECT * FROM {table} ORDER BY {order} LIMIT ?",
                               (min(limit, 200),)).fetchall()
         result = []
         for row in rows:
@@ -144,6 +155,16 @@ class Store:
                         pass
             result.append(item)
         return result
+
+    def diagnostic_history(self, *, operational: bool, limit: int = 100) -> list[dict]:
+        comparison = "NOT IN" if operational else "IN"
+        with self.connection() as db:
+            rows = db.execute(
+                f"SELECT * FROM events WHERE kind {comparison} "
+                "('entry_decision','contract_evaluation') ORDER BY id DESC LIMIT ?",
+                (min(limit, 100),),
+            ).fetchall()
+        return [{**dict(row), "payload": json.loads(row["payload"])} for row in rows]
 
     def journal_page(self, *, limit: int = 50, cursor: str | None = None) -> dict:
         """Read a bounded page from a fixed insertion snapshot, with stable tie ordering."""
