@@ -1051,6 +1051,10 @@ class Engine:
         self.entry_decision(setup, now_utc() if live else at, "submission", "submitted",
                             "Entry intent submitted; see broker order outcome", contract.symbol)
 
+    def _persist_heartbeat(self, at: datetime):
+        self.state.heartbeat = at
+        self.persist()
+
     async def manage(self, quotes: dict[str, Quote], at: datetime, *, poll=True):
         s = self.state
         self.roll_session(at)
@@ -1089,6 +1093,7 @@ class Engine:
             if reason and not s.order and not self.confirmed_broker_flat:
                 if p.next_exit_retry_at is not None:
                     if at < p.next_exit_retry_at:
+                        self._persist_heartbeat(at)
                         return
                     if poll:
                         async with asyncio.timeout(6):
@@ -1099,6 +1104,7 @@ class Engine:
                     if self.retry_verified != (p.entry_time, p.exit_rejections):
                         s.reconciled = False
                         s.error = "Closing retry awaiting matching broker exposure and no open orders"
+                        self._persist_heartbeat(at)
                         return
                 if quote is None or not quote.valid_for_exit or not quote.fresh(
                     at, p.settings.quote_max_age_seconds
@@ -1112,8 +1118,7 @@ class Engine:
                 s.flatten_requested = False
                 s.pause_reason = "Confirmed flat; trading remains paused"
             self.activate_pending()
-        s.heartbeat = at
-        self.persist()
+        self._persist_heartbeat(at)
 
 
 @dataclass

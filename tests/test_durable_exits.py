@@ -118,3 +118,30 @@ async def test_fresh_exit_quote_clears_only_the_owned_waiting_error(tmp_path, co
     engine.state.error = 'Broker reconciliation required'
     await engine.manage({contract.symbol:quote}, at + timedelta(seconds=2))
     assert engine.state.error == 'Broker reconciliation required'
+
+
+@pytest.mark.parametrize('cooldown', [True, False], ids=['cooldown', 'unverified-exposure'])
+async def test_standalone_retry_wait_persists_heartbeat_and_status(
+    tmp_path, contract, quote, at, cooldown,
+):
+    broker, store = ReplayBroker(), Store(tmp_path)
+    engine = Engine(store, broker)
+    await filled_entry(engine, broker, contract, at)
+    p = engine.state.position
+    p.closing_reason = 'Initial stop'
+    p.exit_rejections = 1
+    p.next_exit_retry_at = at + timedelta(seconds=2 if cooldown else -1)
+    engine.state.heartbeat = at - timedelta(seconds=5)
+    engine.persist()
+
+    await engine.manage({contract.symbol:quote}, at, poll=False)
+
+    saved = store.load_state()
+    assert saved.heartbeat == at
+    assert saved.position.last_bid == quote.bid
+    assert saved.position.closing_reason == 'Initial stop'
+    assert saved.position.next_exit_retry_at == p.next_exit_retry_at
+    assert saved.order is None and len(broker.orders) == 1
+    if not cooldown:
+        assert saved.reconciled is False
+        assert saved.error == 'Closing retry awaiting matching broker exposure and no open orders'
