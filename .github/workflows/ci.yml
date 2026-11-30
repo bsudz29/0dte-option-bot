@@ -12,6 +12,8 @@ jobs:
           python-version: '3.12'
       - uses: astral-sh/setup-uv@v6
       - run: uv sync --frozen --extra dev
+      - run: uv run python scripts/check-lock.py
+      - run: uv run pyright
       - run: uv run ruff check src tests
       - run: uv run pytest -q
       - uses: actions/setup-node@v4
@@ -40,3 +42,23 @@ jobs:
           push: false
           cache-from: type=gha
           cache-to: type=gha,mode=max
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64
+          load: true
+          tags: zero-dte-ci:base
+          cache-from: type=gha
+      - name: Build Pi overlay from matching compiled assets
+        run: |
+          docker create --name asset-source zero-dte-ci:base
+          mkdir -p /tmp/pi-overlay/frontend
+          docker cp asset-source:/app/frontend/dist /tmp/pi-overlay/frontend/dist
+          docker rm asset-source
+          cp -R src /tmp/pi-overlay/src
+          cp requirements.lock Dockerfile.pi /tmp/pi-overlay/
+          docker buildx build --builder default --load --build-arg BASE_IMAGE=zero-dte-ci:base -f /tmp/pi-overlay/Dockerfile.pi -t zero-dte-ci:overlay /tmp/pi-overlay
+      - name: Smoke both container runtimes
+        run: |
+          docker run --rm --network none -v "$PWD/scripts/image-smoke.py:/tmp/image-smoke.py:ro" zero-dte-ci:base python /tmp/image-smoke.py
+          docker run --rm --network none -v "$PWD/scripts/image-smoke.py:/tmp/image-smoke.py:ro" zero-dte-ci:overlay python /tmp/image-smoke.py

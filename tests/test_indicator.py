@@ -96,7 +96,7 @@ def test_duplicate_and_interpolated_bars_rejected():
 
 def test_single_vote_can_produce_weak_bias_without_pivots():
     indicator = BiasIndicator(Settings())
-    for i, bar in enumerate(series(8)):
+    for bar in series(8):
         # This is a source quirk: adjustments are not gated on trend structure.
         result = indicator.update(bar)
     assert indicator.highs == []
