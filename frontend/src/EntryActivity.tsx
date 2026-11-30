@@ -115,7 +115,7 @@ export function EntryActivity({data}: {data: Snapshot}) {
     try { sessionStorage.setItem(filterKey, JSON.stringify(next)); } catch { /* Filtering works without storage. */ }
   }
   const health = data.entry_diagnostics_health;
-  return <section className="panel entry-log" aria-labelledby="entry-log-title">
+  return <><section className="panel entry-log" aria-labelledby="entry-log-title">
     <header className="panel-head"><h2 id="entry-log-title">Entry decisions</h2>
       <span className="section-meta">{matches.length} {matches.length === 1 ? 'record' : 'records'}</span></header>
     <div className="entry-filters">
@@ -146,8 +146,11 @@ export function EntryActivity({data}: {data: Snapshot}) {
         </details></li>;
       })}</ol>}
     {matches.length > limit && <button type="button" className="text-button more-events" onClick={() => setLimit(n => n+12)}>Show more decisions ({matches.length-limit} remaining)</button>}
-    <div className="panel-note">Entry records from the latest 100 engine events. The engine keeps a shared history of about 5,000 events.</div>
-  </section>;
+    <div className="panel-note">Latest 100 entry records. The engine keeps a shared history of about 5,000 events.</div>
+  </section><section className="panel"><h2>Operational diagnostics</h2>
+    {!(data.operational_events?.length) ? <p>No operational diagnostics recorded.</p> :
+      <ol>{data.operational_events.map(event => <li key={event.id}><strong>{event.kind.replaceAll('_', ' ')}</strong> · <time>{stamp(event.created_at)}</time><pre>{JSON.stringify(event.payload, null, 2)}</pre></li>)}</ol>}
+  </section></>;
 }
 
 export function ReplayEvaluations({totals}: {totals: EvaluationTotals}) {

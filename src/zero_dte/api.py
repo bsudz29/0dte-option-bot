@@ -14,7 +14,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response
-from fastapi.responses import FileResponse, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import Field
 
@@ -49,7 +49,7 @@ class BacktestRequest(Model):
 def can_backtest(store: Store, low_memory: bool) -> tuple[bool, str]:
     if not low_memory:
         return True, "Separate backtest worker"
-    state, _ = store.load()
+    state = store.load_state()
     if not state.paused or state.position or state.order:
         return False, "On the Pi, pause trading and confirm flat before backtesting"
     local = now_utc().astimezone(ET)
@@ -76,7 +76,7 @@ def compact_snapshot(payload: dict, previous: dict, journal: dict | None = None)
     for symbol in set(previous) - set(payload["markets"]):
         del previous[symbol]
     if journal is not None:
-        for key in ("notification_events", "activity_events", "trades", "commands", "jobs"):
+        for key in ("notification_events", "activity_events", "operational_events", "trades", "commands", "jobs"):
             if key not in payload:
                 continue
             if key in journal and payload[key] == journal[key]:
@@ -111,7 +111,9 @@ def create_app(directory: str | Path | None = None, *, password: str | None = No
         if length < 0:
             return Response(status_code=400)
         if length > MAX_REQUEST_BODY_BYTES:
-            return Response("Request too large", status_code=413)
+            return JSONResponse({"detail": "Request too large"}, status_code=413,
+                headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff",
+                         "X-Frame-Options": "DENY"})
         if request.method not in {"GET", "HEAD"}:
             origin = request.headers.get("origin")
             if origin and urlsplit(origin).netloc != request.headers.get("host"):
@@ -186,7 +188,7 @@ def create_app(directory: str | Path | None = None, *, password: str | None = No
         return {"ok": True}
 
     def snapshot():
-        state, _ = store.load()
+        state = store.load_state()
         try:
             study = shadow_status(store.directory)
         except Exception:
@@ -234,7 +236,8 @@ def create_app(directory: str | Path | None = None, *, password: str | None = No
                 "position_quote_stale": bool(state.position and (quote_age is None or quote_age >
                     state.position.settings.quote_max_age_seconds)),
                 "commands": store.recent("commands", 12),
-                "activity_events": store.recent("events", 100),
+                "activity_events": store.diagnostic_history(operational=False),
+                "operational_events": store.diagnostic_history(operational=True),
                 "trades": store.recent("trades", 100), "jobs": store.recent("jobs", 10)}
 
     @app.get("/api/status", dependencies=[Depends(authenticate)])
@@ -274,10 +277,23 @@ def create_app(directory: str | Path | None = None, *, password: str | None = No
         nonlocal sse_clients
         if sse_clients >= 8:
             raise HTTPException(429, "Too many dashboard connections")
+        sse_clients += 1
+        released = False
+
+        def release():
+            nonlocal sse_clients, released
+            if not released:
+                released = True
+                sse_clients -= 1
+
+        class ReservedStream(StreamingResponse):
+            async def __call__(self, scope, receive, send):
+                try:
+                    await super().__call__(scope, receive, send)
+                finally:
+                    release()
 
         async def stream():
-            nonlocal sse_clients
-            sse_clients += 1
             series_cache = {}
             journal_cache = {} if journal_delta else None
             try:
@@ -293,10 +309,14 @@ def create_app(directory: str | Path | None = None, *, password: str | None = No
                     yield "data: " + json.dumps(payload, allow_nan=False, separators=(",", ":")) + "\n\n"
                     await asyncio.sleep(2)
             finally:
-                sse_clients -= 1
+                release()
 
-        return StreamingResponse(stream(), media_type="text/event-stream",
-                                 headers={"X-Accel-Buffering": "no"})
+        try:
+            return ReservedStream(stream(), media_type="text/event-stream",
+                                  headers={"X-Accel-Buffering": "no"})
+        except BaseException:
+            release()
+            raise
 
     @app.post("/api/commands", status_code=202, dependencies=[Depends(authenticate)])
     def command(body: CommandRequest):

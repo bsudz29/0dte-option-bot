@@ -45,7 +45,7 @@ services:
     cpus: 1.0
     stop_grace_period: 90s
     healthcheck:
-      test: [CMD, python, -c, "from zero_dte.storage import Store; from zero_dte.models import now_utc; s,_=Store('/data').load(); assert s.heartbeat and (now_utc()-s.heartbeat).total_seconds()<30"]
+      test: [CMD, python, -c, "import sqlite3; from datetime import datetime,UTC; db=sqlite3.connect('file:/data/bot.sqlite3?mode=ro',uri=True,timeout=2); row=db.execute(\"SELECT json_extract(payload,'$.heartbeat') FROM state WHERE id=1\").fetchone(); assert row and row[0] and 0 <= (datetime.now(UTC)-datetime.fromisoformat(row[0])).total_seconds() < 30"]
       interval: 20s
       timeout: 5s
       retries: 3

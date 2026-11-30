@@ -11,13 +11,13 @@ case "${1:-help}" in
     cat "$task_env" > .env
     rm "$task_env"
     chmod 600 .env
-    mkdir -p data/datasets data/secrets data/recordings backups
-    chmod 700 data data/secrets backups
+    mkdir -p data/datasets data/secrets data/recordings data/shadow backups
+    chmod 700 data data/secrets data/shadow backups
     echo 'Initialized. Set DASHBOARD_PASSWORD and paper credentials in .env, then run scripts/bot start.'
     ;;
   start)
     docker compose up -d --build api engine
-    if [ -f data/shadow/protocol.json ] && [ "$(sed -n 's/^SHADOW_EXPERIMENT_ENABLED=//p' .env)" = true ]; then
+    if [ -f data/shadow/protocol.json ] && python3 -c 'import shlex,sys; values=[shlex.split(line.split("=",1)[1],comments=True) for line in open(".env") if line.split("=",1)[0].strip() in ("SHADOW_EXPERIMENT_ENABLED","export SHADOW_EXPERIMENT_ENABLED")]; sys.exit(not values or not values[-1] or values[-1][0].lower() != "true")' ; then
       docker compose --profile experiment up -d shadow
     fi
     ;;
