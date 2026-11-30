@@ -1,0 +1,7 @@
+{
+  "include": ["src/zero_dte/storage.py", "src/zero_dte/http_limits.py"],
+  "typeCheckingMode": "basic",
+  "pythonVersion": "3.12",
+  "venvPath": ".",
+  "venv": ".venv"
+}

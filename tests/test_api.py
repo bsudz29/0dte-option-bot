@@ -171,14 +171,14 @@ def test_withdraw_and_submission_race_cannot_queue_a_withdrawn_identity(client):
     for _ in range(8):
         identifier, barrier = str(uuid.uuid4()), Barrier(2)
 
-        def submit():
+        def submit(barrier=barrier, identifier=identifier):
             barrier.wait()
             try:
                 return store.command(identifier, "resume", {})
             except ValueError:
                 return None
 
-        def withdraw():
+        def withdraw(barrier=barrier, identifier=identifier):
             barrier.wait()
             return client.post(f"/api/commands/{identifier}/withdraw", headers=headers).json()
 

@@ -11,3 +11,8 @@ entries use the existing versioned settings command; neither changes automatical
 
 Each implementation commit must pass Ruff, backend tests, frontend build and browser
 tests. Keep real broker credentials and account data out of fixtures and CI.
+
+CI checks the runtime lock export, type-checks storage/body-limit boundaries, and enables
+B/ASYNC lint rules. Two documented engine/feed lint exceptions preserve the registered
+study hash until the isolated engine branch lands. Docker CI builds both architectures,
+then builds the Pi overlay from matching assets and smoke-tests both runtime images.
