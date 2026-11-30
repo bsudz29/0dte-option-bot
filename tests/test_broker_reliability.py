@@ -190,3 +190,25 @@ async def test_replacement_chain_is_followed_with_identity_validation(tmp_path, 
     await engine.poll_order(at)
     assert engine.state.order.client_id == 'replacement'
     assert engine.state.order.reason == 'entry'
+
+
+async def test_resume_in_later_batch_cannot_undo_flatten(tmp_path, at):
+    store, broker = Store(tmp_path), ReplayBroker()
+    engine = Engine(store, broker)
+    engine.state.connected = engine.state.reconciled = True
+    engine.state.paused = False
+    for _ in range(20):
+        store.command(str(uuid.uuid4()), 'pause', {})
+    resume = str(uuid.uuid4())
+    store.command(resume, 'resume', {})
+    for _ in range(29):
+        store.command(str(uuid.uuid4()), 'pause', {})
+    store.command(str(uuid.uuid4()), 'flatten', {})
+    await engine.commands(at)
+    await engine.manage({}, at)  # Already flat: the Flatten flag can now clear.
+    assert not engine.state.flatten_requested
+    await engine.commands(at)
+    assert engine.state.paused
+    with store.connection() as db:
+        row = db.execute('SELECT status,result FROM commands WHERE id=?', (resume,)).fetchone()
+    assert row['status'] == 'rejected' and 'predates' in row['result']
