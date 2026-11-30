@@ -675,7 +675,9 @@ class Engine:
             return
         age = (at - order.created_at).total_seconds()
         # Never replace until cancellation/fill is observed terminal on a later lookup.
-        if age >= (5 if order.side == "buy" else 3) or (s.flatten_requested and order.side == "buy"):
+        if order.status not in {"pending_cancel", "pending_replace"} and (
+            age >= (5 if order.side == "buy" else 3) or (s.flatten_requested and order.side == "buy")
+        ):
             if cancel:
                 await self.broker.cancel(order)
             else:
@@ -1213,6 +1215,15 @@ async def _run_engine(store: Store, broker: Broker, provider, stop: asyncio.Even
         shadow.contracts(kwargs.get("symbol", "SPY"), result, now_utc())
         return result
 
+    def schedule_discovery(poll, spot_bar, at, kwargs):
+        if (spot_bar and not s.position and not stop.is_set() and poll.contracts_task is None
+            and (poll.contracts_retry_at is None or at >= poll.contracts_retry_at)
+            and (poll.last_contracts is None or (at-poll.last_contracts).total_seconds() >= 60
+                 or poll.contracts_distance != s.settings.max_strike_distance_pct)):
+            poll.distance = s.settings.max_strike_distance_pct
+            poll.contracts_task = launch(asyncio.wait_for(read_contracts(
+                spot_bar.close, at, poll.distance, kwargs), timeout=30))
+
     while True:
         shadow.preempt()
         at = now_utc()
@@ -1363,6 +1374,9 @@ async def _run_engine(store: Store, broker: Broker, provider, stop: asyncio.Even
                 # Preserve the default provider call signature for existing SPY integrations.
                 kwargs = {} if symbol == "SPY" else {"symbol": symbol}
                 try:
+                    # Discovery retries have their own clock, independent of a
+                    # slow or empty ten-second bar poll.
+                    schedule_discovery(poll, market.last_bar, at, kwargs)
                     if (poll.bars_task and not poll.bars_task.done()
                         and market.market_data_requested_at
                         and (at-market.market_data_requested_at).total_seconds()
@@ -1421,14 +1435,7 @@ async def _run_engine(store: Store, broker: Broker, provider, stop: asyncio.Even
                             market.market_connected, market.market_error = True, None
                             s.connected = any(engine.market(ticker).market_connected for ticker in enabled)
                             spot_bar = bars[-1] if bars else market.last_bar
-                            if (spot_bar and not s.position and not stop.is_set() and poll.contracts_task is None
-                                and (poll.contracts_retry_at is None or at >= poll.contracts_retry_at)
-                                and (poll.last_contracts is None
-                                     or (at-poll.last_contracts).total_seconds() >= 60
-                                     or poll.contracts_distance != s.settings.max_strike_distance_pct)):
-                                poll.distance = s.settings.max_strike_distance_pct
-                                poll.contracts_task = launch(asyncio.wait_for(read_contracts(
-                                    spot_bar.close, at, poll.distance, kwargs), timeout=30))
+                            schedule_discovery(poll, spot_bar, at, kwargs)
                             if bars:
                                 completed = [bar for bar in bars if bar.available_at <= now_utc()]
                                 for index, bar in enumerate(completed):

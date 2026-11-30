@@ -106,4 +106,4 @@ async def test_discovery_failure_retries_after_five_seconds_even_with_empty_bars
     monkeypatch.setattr(module.asyncio, 'sleep', advance)
     await asyncio.wait_for(module.run_engine(store, broker, Data(), stop), 2)
     assert len(scans) == 2
-    assert 5 <= (scans[1] - scans[0]).total_seconds() < 60
+    assert 5 <= (scans[1] - scans[0]).total_seconds() <= 7
