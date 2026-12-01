@@ -337,16 +337,18 @@ def exit_reason(position: Position, quote: Quote | None, at: datetime, bias: Bia
     position.last_quote_at = quote.timestamp
     if quote.bid >= _price_after_change(position.entry_price, c.trailing_activation_pct):
         position.trailing_active = True
+    fees = Decimal(str(position.entry_fee)) + Decimal(str(c.estimated_fee_per_side))
+    cost = Decimal(str(position.entry_price)) + fees / position.contract.multiplier
+    break_even = tick_price(float(cost), position.contract.tick, buy=True)
+    executable = buffered_exit_limit(quote.bid, position.contract.tick, c.exit_buffer_cents)
     if (c.break_even_activation_pct is not None
-        and quote.bid >= _price_after_change(position.entry_price, c.break_even_activation_pct)):
+        and quote.bid >= _price_after_change(position.entry_price, c.break_even_activation_pct)
+        and executable > break_even):
         position.break_even_active = True
     if quote.bid <= _price_after_change(position.entry_price, -c.initial_stop_pct):
         return "Initial stop"
     if position.break_even_active:
-        fees = Decimal(str(position.entry_fee)) + Decimal(str(c.estimated_fee_per_side))
-        cost = Decimal(str(position.entry_price)) + fees / position.contract.multiplier
-        break_even = tick_price(float(cost), position.contract.tick, buy=True)
-        if buffered_exit_limit(quote.bid, position.contract.tick, c.exit_buffer_cents) <= break_even:
+        if executable <= break_even:
             return "Break-even stop"
     if position.trailing_active and quote.bid <= _price_after_change(position.high_bid, -c.trailing_distance_pct):
         return "Trailing stop"

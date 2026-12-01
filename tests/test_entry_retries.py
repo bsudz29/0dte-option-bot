@@ -345,7 +345,9 @@ async def test_secondary_market_cancel_rearms_only_that_market_across_restart(tm
     restored = Engine(store, broker)
     await restored.reconcile()
     restored.state.connected = True
-    for symbol in ("SPY", "IWM", "QQQ"):
+    # Exercise QQQ's retry first; other unattempted setups remain blocked by its
+    # working order rather than being permanently suppressed by their prior candle.
+    for symbol in ("QQQ", "SPY", "IWM"):
         signal = restored.market(symbol).entry_signal
         assert signal.id == signals[symbol]
         assert signal.retry_pending == (symbol == "QQQ")
