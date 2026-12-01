@@ -56,6 +56,27 @@ services:
     mem_limit: 224m
     cpus: 0.75
     stop_grace_period: 10s
+  monitor:
+    <<: *service
+    profiles: [monitoring]
+    command: [python, -m, zero_dte.monitor]
+    # No broker keys, dashboard password, trading ledger or study directory.
+    env_file: []
+    environment:
+      MONITOR_API_URL: http://api:8080
+      MONITOR_TOKEN: "${MONITOR_TOKEN:-}"
+      MONITOR_PING_URL: "${MONITOR_PING_URL:-}"
+      MONITOR_STATE_PATH: /monitor/status.json
+    volumes:
+      - ./data/monitor:/monitor
+    mem_limit: 64m
+    cpus: 0.1
+    stop_grace_period: 5s
+    healthcheck:
+      test: [CMD, python, -c, "import json; from datetime import datetime,UTC; s=json.load(open('/monitor/status.json')); assert s['reason']=='healthy' and s['watchdog_delivery']=='delivered' and 0 <= (datetime.now(UTC)-datetime.fromisoformat(s['checked_at'])).total_seconds() < 60"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
   shadow:
     <<: *service
     profiles: [experiment]

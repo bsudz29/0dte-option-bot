@@ -96,6 +96,10 @@ def create_app(directory: str | Path | None = None, *, password: str | None = No
     if len(password) < 16:
         raise RuntimeError("Set DASHBOARD_PASSWORD to a unique password of at least 16 characters")
     expected_password = hashlib.sha256(password.encode()).digest()
+    monitor_token = os.getenv("MONITOR_TOKEN", "")
+    if monitor_token and len(monitor_token) < 32:
+        raise RuntimeError("MONITOR_TOKEN must contain at least 32 characters")
+    monitor_digest = hashlib.sha256(monitor_token.encode()).digest() if monitor_token else None
     app = FastAPI(title="Intraday Paper Bot", docs_url=None, redoc_url=None, openapi_url=None)
     app.add_middleware(RequestBodyLimitMiddleware)
     app.state.store = store
@@ -140,6 +144,15 @@ def create_app(directory: str | Path | None = None, *, password: str | None = No
         ):
             raise HTTPException(403, "Invalid request token; reload and try again")
         return dict(row)
+
+    def authenticate_heartbeat(request: Request):
+        # This credential grants access to heartbeat only, never sessions or commands.
+        authorization = request.headers.get("authorization", "")
+        if monitor_digest and authorization.startswith("Bearer ") and hmac.compare_digest(
+            hashlib.sha256(authorization[7:].encode()).digest(), monitor_digest
+        ):
+            return
+        authenticate(request)
 
     @app.get("/healthz")
     def health():
@@ -249,7 +262,7 @@ def create_app(directory: str | Path | None = None, *, password: str | None = No
         except InvalidJournalCursor:
             raise HTTPException(400, "Invalid journal cursor; refresh the latest records") from None
 
-    @app.get("/api/heartbeat", dependencies=[Depends(authenticate)])
+    @app.get("/api/heartbeat", dependencies=[Depends(authenticate_heartbeat)])
     def heartbeat():
         # Read only operational fields. Never load chart arrays, research or journals.
         with store.connection() as db:

@@ -2,7 +2,10 @@
 # Compile frontend/dist from this exact checkout before building this small overlay.
 ARG BASE_IMAGE=0dte-option-bot:local
 FROM ${BASE_IMAGE}
+USER root
 COPY requirements.lock /app/overlay-requirements.lock
 RUN python -c "from pathlib import Path; assert Path('/app/requirements.lock').read_bytes() == Path('/app/overlay-requirements.lock').read_bytes(), 'Runtime dependencies changed: build the standard Dockerfile instead'"
 COPY src/ /app/src/
 COPY frontend/dist/ /app/frontend/dist/
+RUN chmod -R a+rX /app/src /app/frontend/dist
+USER bot
