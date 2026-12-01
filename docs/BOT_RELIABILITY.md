@@ -1,8 +1,9 @@
 # Reliability implementation
 
-The dashboard/operational changes are independent of implementation_hash(). Engine,
-provider and model changes are isolated until the current study is archived. Host work
-is a separate maintenance task described in PI_MAINTENANCE.md.
+The original study was archived on December 1, 2026, and its capture remains disabled.
+Bot correctness and reliability take priority over registering the next experiment.
+The dashboard/operational changes are independent of implementation_hash(). Host work
+uses the guarded maintenance procedure described in PI_MAINTENANCE.md.
 
 The dashboard reads only the ledger payload, reserving each SSE connection before
 response startup. Entry history and operational diagnostics have independent 100-record
@@ -12,7 +13,7 @@ entries use the existing versioned settings command; neither changes automatical
 Each implementation commit must pass Ruff, backend tests, frontend build and browser
 tests. Keep real broker credentials and account data out of fixtures and CI.
 
-## Engine release behavior (isolated until study archival)
+## Deployed engine release behavior
 
 Closing reasons are durable for every exit trigger. Flatten, daily loss and session
 cutoff can upgrade the reason in that order. Sell rejection retries wait 2, 4, 8,
@@ -53,10 +54,11 @@ Study capture improvements sort eligible quote demand near ATM and record auxili
 round-trip latency. The 750ms auxiliary timeout is unchanged pending measured evidence.
 New replay uses the same bid-only closing validation as the engine. The previous
 registered runtime remains necessary to reproduce the archived study.
-CI checks the runtime lock export, type-checks storage/body-limit boundaries, and enables
-B/ASYNC lint rules. Two documented engine/feed lint exceptions preserve the registered
-study hash until the isolated engine branch lands. Docker CI builds both architectures,
-then builds the Pi overlay from matching assets and smoke-tests both runtime images.
+CI checks the runtime lock export, type-checks all source modules, and enables B/ASYNC
+lint rules. Docker CI builds both architectures, then builds the Pi overlay from matching
+assets and smoke-tests both runtime images. The overlay also tests restrictive host
+source permissions and the Pi's UID override. Image code/assets are readable by the
+non-root runtime without changing host checkout permissions.
 
 
 ## Follow-up audit repairs

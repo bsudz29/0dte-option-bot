@@ -11,8 +11,8 @@ case "${1:-help}" in
     cat "$task_env" > .env
     rm "$task_env"
     chmod 600 .env
-    mkdir -p data/datasets data/secrets data/recordings data/shadow backups
-    chmod 700 data data/secrets data/shadow backups
+    mkdir -p data/datasets data/secrets data/recordings data/shadow data/monitor backups
+    chmod 700 data data/secrets data/shadow data/monitor backups
     echo 'Initialized. Set DASHBOARD_PASSWORD and paper credentials in .env, then run scripts/bot start.'
     ;;
   start)
@@ -24,11 +24,12 @@ case "${1:-help}" in
   stop)
     echo 'Requesting graceful shutdown. Inspect broker exposure if closing cannot complete.'
     docker compose stop engine
-    docker compose --profile experiment stop api worker shadow
+    docker compose --profile experiment --profile monitoring stop api worker shadow monitor
     ;;
   status) docker compose ps ;;
   logs) docker compose logs --tail=100 -f "${2:-engine}" ;;
   research) docker compose --profile research up -d worker ;;
+  monitor) docker compose --profile monitoring up -d --no-build monitor ;;
   experiment) docker compose --profile experiment up -d shadow ;;
   backup)
     task_stamp=$(date -u +%Y%m%dT%H%M%SZ)
@@ -37,5 +38,5 @@ case "${1:-help}" in
     chmod 600 "backups/$task_stamp.sqlite3"
     docker compose exec -T api rm "/data/backup-$task_stamp.sqlite3"
     ;;
-  *) echo 'Usage: scripts/bot {init|start|stop|status|logs [service]|research|experiment|backup}' ;;
+  *) echo 'Usage: scripts/bot {init|start|stop|status|logs [service]|research|monitor|experiment|backup}' ;;
 esac

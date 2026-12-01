@@ -56,9 +56,11 @@ jobs:
           docker cp asset-source:/app/frontend/dist /tmp/pi-overlay/frontend/dist
           docker rm asset-source
           cp -R src /tmp/pi-overlay/src
+          find /tmp/pi-overlay/src -type f -exec chmod 600 {} +
           cp requirements.lock Dockerfile.pi /tmp/pi-overlay/
           docker buildx build --builder default --load --build-arg BASE_IMAGE=zero-dte-ci:base -f /tmp/pi-overlay/Dockerfile.pi -t zero-dte-ci:overlay /tmp/pi-overlay
       - name: Smoke both container runtimes
         run: |
           docker run --rm --network none -v "$PWD/scripts/image-smoke.py:/tmp/image-smoke.py:ro" zero-dte-ci:base python /tmp/image-smoke.py
           docker run --rm --network none -v "$PWD/scripts/image-smoke.py:/tmp/image-smoke.py:ro" zero-dte-ci:overlay python /tmp/image-smoke.py
+          docker run --rm --network none --user 1000:1000 -v "$PWD/scripts/image-smoke.py:/tmp/image-smoke.py:ro" zero-dte-ci:overlay python /tmp/image-smoke.py
