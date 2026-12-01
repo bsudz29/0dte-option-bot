@@ -56,3 +56,13 @@ def test_zero_limits_discarded_by_docker_require_container_recreation():
     containers["engine"]["HostConfig"]["Memory"] = 999
     with pytest.raises(AssertionError, match="unexpected configured limit"):
         maintenance.limits_need_recreation(containers)
+
+
+def test_optional_monitor_limit_is_reapplied_without_requiring_it_to_exist():
+    containers = {service: {"HostConfig": {"Memory": limit}}
+                  for service, limit in maintenance.LIMITS.items() if service != "monitor"}
+    assert not maintenance.limits_need_recreation(containers)
+    containers["monitor"] = {"HostConfig": {"Memory": 0}}
+    assert maintenance.limits_need_recreation(containers)
+    containers["monitor"]["HostConfig"]["Memory"] = maintenance.LIMITS["monitor"]
+    assert not maintenance.limits_need_recreation(containers)

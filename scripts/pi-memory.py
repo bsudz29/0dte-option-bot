@@ -21,7 +21,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 STATE = ROOT / "backups/host-memory.json"
 BOOT = Path("/boot/firmware/cmdline.txt")
-LIMITS = {"api": 160 * 1024**2, "engine": 224 * 1024**2}
+LIMITS = {"api": 160 * 1024**2, "engine": 224 * 1024**2, "monitor": 64 * 1024**2}
 
 
 def run(*args, code=None):
@@ -174,8 +174,11 @@ def reboot(meta):
 
 
 def limits_need_recreation(containers):
-    for service, expected in LIMITS.items():
-        actual = containers[service]["HostConfig"]["Memory"]
+    assert {"api", "engine"} <= containers.keys(), "Required trading services missing"
+    assert containers.keys() <= LIMITS.keys(), "Unexpected service in maintenance scope"
+    for service, obj in containers.items():
+        expected = LIMITS[service]
+        actual = obj["HostConfig"]["Memory"]
         assert actual in {0, expected}, f"{service} unexpected configured limit; review Compose configuration"
     return any(obj["HostConfig"]["Memory"] == 0 for obj in containers.values())
 
@@ -190,20 +193,25 @@ def finish(meta):
         assert report["state"][key] == meta["pre_state"][key], f"{key} changed; review before resuming"
     containers = {}
     for service in LIMITS:
-        cid = run("docker", "compose", "ps", "-q", service)
+        cid = run("docker", "compose", "--profile", "monitoring", "ps", "-q", service)
+        if service == "monitor" and not cid:
+            continue
         containers[service] = json.loads(run("docker", "inspect", cid))[0]
     # Docker discarded the requested limits when these containers were created without
     # controller support. A host reboot alone does not put them back in HostConfig.
     if limits_need_recreation(containers):
-        run("docker", "compose", "up", "-d", "--no-deps", "--no-build", "--force-recreate", "api", "engine")
+        run("docker", "compose", "--profile", "monitoring", "up", "-d", "--no-deps",
+            "--no-build", "--force-recreate", *containers)
         meta["containers_recreated"] = True
         write(STATE, meta)
         print("Applied configured limits to new containers. Entries remain paused. Wait for health/reconciliation, then run finish again.")
         return
     limits = {}
-    for service, expected in LIMITS.items():
-        obj = containers[service]
-        assert obj["State"]["Health"]["Status"] == "healthy", f"{service} not healthy"
+    for service, obj in containers.items():
+        expected = LIMITS[service]
+        assert obj["State"]["Running"], f"{service} stopped during verification"
+        if service != "monitor":
+            assert obj["State"]["Health"]["Status"] == "healthy", f"{service} not healthy"
         relative = Path("/proc", str(obj["State"]["Pid"]), "cgroup").read_text().strip().split("::", 1)[1]
         assert ".." not in Path(relative).parts
         cgroup = Path("/sys/fs/cgroup") / relative.lstrip("/")
