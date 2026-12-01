@@ -105,7 +105,7 @@ async def test_attempt_and_order_identity_are_durable_before_external_submission
     with pytest.raises(RuntimeError, match="Process stopped"):
         await signal_bar(engine, contract, quote, at, 0)
     saved, _ = store.load()
-    assert saved.order.status == "intent"
+    assert saved.order.status == "unknown"
     assert saved.entry_signal.attempts == 1
     assert saved.order.signal_id == saved.entry_signal.id
     original_id = saved.order.client_id

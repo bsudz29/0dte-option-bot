@@ -4,6 +4,7 @@ from collections import Counter
 from datetime import date, datetime, timedelta
 from decimal import Decimal
 from functools import lru_cache
+from typing import cast
 from zoneinfo import ZoneInfo
 
 from .diagnostics import ContractEvaluationSummary, ContractSample, ContractThresholds
@@ -76,12 +77,13 @@ def entry_alignment(bias: Bias, bar: Bar | None, settings: Settings | None = Non
     long = bias.direction == "long"
     checks = {}
     if full_alignment:
-        checks["vwap"] = (bar.close > bias.vwap and bias.vwap_slope > 0) if long else (
-            bar.close < bias.vwap and bias.vwap_slope < 0
+        vwap, slope, ema9, ema20, ema50, regression = cast(tuple[float, float, float, float, float, float], trend_values)
+        checks["vwap"] = (bar.close > vwap and slope > 0) if long else (
+            bar.close < vwap and slope < 0
         )
-        checks["ema"] = (bias.ema9 > bias.ema20 > bias.ema50) if long else (
-            bias.ema9 < bias.ema20 < bias.ema50)
-        checks["regression"] = bias.regression_span > 0 if long else bias.regression_span < 0
+        checks["ema"] = (ema9 > ema20 > ema50) if long else (
+            ema9 < ema20 < ema50)
+        checks["regression"] = regression > 0 if long else regression < 0
     if session_pivots:
         structure_key = "session_structure"
         structure = bias.session_structure_direction
@@ -241,11 +243,11 @@ def _assess_quote(contract: Contract, q: Quote | None, at: datetime,
     sample.premium, sample.planned_loss = premium, planned_loss
     if spread > limits.max_spread_absolute + 1e-9:
         failures.append("spread_absolute")
-    if sample.spread_pct > limits.max_spread_pct:
+    if sample.spread_pct > limits.max_spread_pct + 1e-9:
         failures.append("spread_pct")
-    if premium > limits.max_premium:
+    if Decimal(str(premium)) > Decimal(str(limits.max_premium)):
         failures.append("premium_cap")
-    if premium + fees > limits.available_cash:
+    if Decimal(str(premium)) + Decimal(str(fees)) > Decimal(str(limits.available_cash)):
         failures.append("cash_exhausted")
     if planned_loss > limits.remaining_loss_budget + 1e-9:
         failures.append("loss_budget")
@@ -263,7 +265,7 @@ def evaluate_contracts(
         max_spread_pct=c.max_spread_pct, max_strike_distance_pct=c.max_strike_distance_pct,
         quote_max_age_seconds=c.quote_max_age_seconds, estimated_fee_per_side=c.estimated_fee_per_side,
         initial_stop_pct=c.initial_stop_pct, exit_buffer_cents=c.exit_buffer_cents,
-        available_cash=200 + state.realized, remaining_loss_budget=c.daily_loss_limit + state.day_pnl,
+        available_cash=money(200 + state.realized), remaining_loss_budget=c.daily_loss_limit + state.day_pnl,
     )
     eligible, exclusions = _contract_universe(contracts, direction=direction, spot=spot, at=at,
                                                state=state, symbol=symbol)
@@ -281,15 +283,15 @@ def evaluate_contracts(
         if len(summary.examples) < 3:
             summary.examples.append(sample)
         failures.update(sample.rejection_reasons)
-        if sample.premium is None:
+        if sample.premium is None or sample.spread_absolute is None:
             continue
         summary.fresh_executable_count += 1
         cheapest = summary.cheapest_executable
-        if cheapest is None or sample.premium < cheapest.premium:
+        if cheapest is None or sample.premium < (cheapest.premium if cheapest.premium is not None else float("inf")):
             summary.cheapest_executable = sample
         if "premium_cap" not in sample.rejection_reasons and "cash_exhausted" not in sample.rejection_reasons:
             tightest = summary.tightest_spread_within_budget
-            if tightest is None or sample.spread_absolute < tightest.spread_absolute:
+            if tightest is None or sample.spread_absolute < (tightest.spread_absolute if tightest.spread_absolute is not None else float("inf")):
                 summary.tightest_spread_within_budget = sample
         if not sample.rejection_reasons:
             summary.accepted_count += 1
@@ -328,8 +330,8 @@ def exit_reason(position: Position, quote: Quote | None, at: datetime, bias: Bia
         position.contract.kind == "put" and bias.direction == "long"
     ):
         return "Opposite bias"
-    if quote is None or not quote.valid or not quote.fresh(at, c.quote_max_age_seconds):
-        return None
+    if quote is None or not quote.valid_for_exit or not quote.fresh(at, c.quote_max_age_seconds):
+        return position.closing_reason
     position.high_bid = max(position.high_bid, quote.bid)
     position.last_bid = quote.bid
     position.last_quote_at = quote.timestamp
@@ -350,4 +352,4 @@ def exit_reason(position: Position, quote: Quote | None, at: datetime, bias: Bia
         return "Trailing stop"
     if c.take_profit_pct is not None and quote.bid >= _price_after_change(position.entry_price, c.take_profit_pct):
         return "Take profit"
-    return None
+    return position.closing_reason

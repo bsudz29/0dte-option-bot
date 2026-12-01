@@ -41,27 +41,27 @@ class Settings(Model):
     extended_hours: bool = True
     require_alignment: bool = True
     require_session_pivots: bool = False
-    lookback: int = Field(90, ge=20, le=200)
-    momentum_bars: int = Field(4, ge=2, le=10)
-    max_premium: float = Field(60, gt=0, le=200)
-    daily_loss_limit: float = Field(20, gt=0, le=200)
-    initial_stop_pct: float = Field(15, ge=1, le=80)
-    trailing_activation_pct: float = Field(15, ge=1, le=200)
-    trailing_distance_pct: float = Field(10, ge=1, le=50)
-    take_profit_pct: float | None = Field(None, ge=5, le=200)
-    break_even_activation_pct: float | None = Field(None, ge=5, le=50)
-    exit_buffer_cents: float = Field(0, ge=0, le=.05, description="Dollars per option share below bid")
-    max_hold_minutes: int = Field(10, ge=1, le=60)
+    lookback: int = Field(default=90, ge=20, le=200)
+    momentum_bars: int = Field(default=4, ge=2, le=10)
+    max_premium: float = Field(default=60, gt=0, le=200)
+    daily_loss_limit: float = Field(default=20, gt=0, le=200)
+    initial_stop_pct: float = Field(default=15, ge=1, le=80)
+    trailing_activation_pct: float = Field(default=15, ge=1, le=200)
+    trailing_distance_pct: float = Field(default=10, ge=1, le=50)
+    take_profit_pct: float | None = Field(default=None, ge=5, le=200)
+    break_even_activation_pct: float | None = Field(default=None, ge=5, le=50)
+    exit_buffer_cents: float = Field(default=0, ge=0, le=.05, description="Dollars per option share below bid")
+    max_hold_minutes: int = Field(default=10, ge=1, le=60)
     entry_start: str = "09:35"
     entry_end: str = "15:30"
     flatten_time: str = "15:45"
-    cooldown_minutes: int = Field(5, ge=0, le=60)
-    max_entries_per_day: int | None = Field(None, ge=1, le=50)
-    max_strike_distance_pct: float = Field(5, gt=0, le=MAX_STRIKE_DISTANCE_PCT)
-    max_spread_absolute: float = Field(0.05, gt=0, le=0.25)
-    max_spread_pct: float = Field(10, gt=0, le=30)
-    estimated_fee_per_side: float = Field(0.03, ge=0, le=5)
-    quote_max_age_seconds: int = Field(10, ge=1, le=60)
+    cooldown_minutes: int = Field(default=5, ge=0, le=60)
+    max_entries_per_day: int | None = Field(default=None, ge=1, le=50)
+    max_strike_distance_pct: float = Field(default=5, gt=0, le=MAX_STRIKE_DISTANCE_PCT)
+    max_spread_absolute: float = Field(default=0.05, gt=0, le=0.25)
+    max_spread_pct: float = Field(default=10, gt=0, le=30)
+    estimated_fee_per_side: float = Field(default=0.03, ge=0, le=5)
+    quote_max_age_seconds: int = Field(default=10, ge=1, le=60)
 
     @model_validator(mode="before")
     @classmethod
@@ -125,13 +125,14 @@ class Bar(Model):
 
 
 class Contract(Model):
+    provider_id: str | None = None
     symbol: str
     underlying: Symbol = "SPY"
     expiration: date
     strike: float = Field(gt=0)
     kind: Literal["call", "put"]
     multiplier: int = 100
-    tick: float = Field(0.01, gt=0)
+    tick: float = Field(default=0.01, gt=0)
     tradable: bool = True
     known_at: datetime | None = None
 
@@ -151,7 +152,7 @@ class Quote(Model):
     bid_size: int = Field(ge=0)
     ask_size: int = Field(ge=0)
     quality: Literal["real", "indicative", "synthetic"] = "real"
-    source: str | None = Field(None, max_length=80)
+    source: str | None = Field(default=None, max_length=80)
 
     @field_validator("timestamp")
     @classmethod
@@ -165,7 +166,13 @@ class Quote(Model):
 
     @property
     def valid(self) -> bool:
-        return self.ask >= self.bid > 0 and self.bid_size > 0 and self.ask_size > 0
+        return (math.isfinite(self.bid) and math.isfinite(self.ask)
+                and self.ask >= self.bid > 0 and self.bid_size > 0 and self.ask_size > 0)
+
+    @property
+    def valid_for_exit(self) -> bool:
+        return (math.isfinite(self.bid) and math.isfinite(self.ask) and self.bid > 0
+                and self.bid_size > 0 and (self.ask == 0 or self.ask >= self.bid))
 
 
 class SpotQuote(Model):
@@ -195,7 +202,7 @@ class FormingCandle(Model):
 
 
 class Bias(Model):
-    session_vwap_samples: int = Field(0, ge=0)
+    session_vwap_samples: int = Field(default=0, ge=0)
     direction: Literal["long", "short", "flat"] = "flat"
     conviction: int = 0
     trend_level: int = 0
@@ -249,10 +256,10 @@ class AlertStatus(Model):
     last_failure_at: datetime | None = None
     last_failure_reason: Literal["Invalid configuration", "HTTP transport unavailable", "Delivery failed",
                                  "Queue full", "Shutdown deadline", "Worker stopped", "Status unavailable"] | None = None
-    delivered: int = Field(0, ge=0)
-    failed: int = Field(0, ge=0)
-    dropped: int = Field(0, ge=0)
-    queued: int = Field(0, ge=0)
+    delivered: int = Field(default=0, ge=0)
+    failed: int = Field(default=0, ge=0)
+    dropped: int = Field(default=0, ge=0)
+    queued: int = Field(default=0, ge=0)
     in_flight: bool = False
 
 
@@ -284,6 +291,11 @@ class EntryResearch(Model):
 
 
 class Order(Model):
+    definitive_refusal: bool = False
+    unknown_since: datetime | None = None
+    broker_error: str | None = None
+    replaces: str | None = None
+    replaced_by: str | None = None
     client_id: str
     symbol: str
     side: Literal["buy", "sell"]
@@ -296,7 +308,7 @@ class Order(Model):
     updated_at: datetime
     reason: str = ""
     signal_id: str | None = None
-    entry_spot: float | None = Field(None, gt=0)
+    entry_spot: float | None = Field(default=None, gt=0)
     entry_research: EntryResearch | None = None
     execution_quote: Quote | None = None
 
@@ -306,10 +318,14 @@ class Order(Model):
 
 
 class Position(Model):
+    broker_flat_confirmed: bool = False
+    closing_reason: str | None = None
+    exit_rejections: int = 0
+    next_exit_retry_at: datetime | None = None
     entry_quote: Quote | None = None
     contract: Contract
     entry_price: float
-    entry_spot: float | None = Field(None, gt=0)
+    entry_spot: float | None = Field(default=None, gt=0)
     entry_research: EntryResearch | None = None
     entry_time: datetime
     entry_fee: float
@@ -326,7 +342,7 @@ class EntrySignal(Model):
     id: str
     direction: Literal["long", "short"]
     config_version: int
-    attempts: int = Field(0, ge=0, le=2)
+    attempts: int = Field(default=0, ge=0, le=2)
     retry_pending: bool = False
 
 
@@ -350,6 +366,9 @@ class MarketState(Model):
 
 
 class EngineState(MarketState):
+    backup_feed_status: Literal["unknown", "healthy", "degraded", "disabled"] = "unknown"
+    backup_feed_error: str | None = None
+    backup_feed_checked_at: datetime | None = None
     entry_diagnostics_health: dict[str, int] = Field(default_factory=lambda: {"queued": 0, "failed": 0, "dropped": 0})
     alert_status: AlertStatus = Field(default_factory=AlertStatus)
     notification_events: list[NotificationEvent] = Field(default_factory=list, max_length=100)

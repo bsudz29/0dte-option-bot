@@ -219,3 +219,12 @@ def test_session_vwap_guard_is_identical_in_rules_and_dashboard(tmp_path, at, sa
         assert expected.status == "warming_up"
         assert expected.checks["vwap"] is False
         assert "same-session samples" in expected.reasons[0]
+
+
+def test_indicator_setting_change_clears_all_bias_state(tmp_path):
+    engine=Engine(Store(tmp_path),ReplayBroker())
+    engine.state.bias=bias_for()
+    engine.state.pending_settings=engine.state.settings.model_copy(update={'lookback':99})
+    engine.activate_pending()
+    assert engine.state.bias == Bias()
+    assert engine.state.skip_reason == 'Indicator settings changed; waiting for warm-up'

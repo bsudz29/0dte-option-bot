@@ -184,3 +184,22 @@ def test_identical_provider_records_do_not_inflate_unique_rejections(at, contrac
     assert summary.universe_count == 4 and summary.metadata_exclusion_counts == {'duplicate_record':2}
     assert summary.eligible_count == 2 and summary.accepted_count == summary.rejected_count == 1
     assert summary.rejection_counts == {'premium_cap':1}
+
+
+def test_cent_cash_boundary_uses_rounded_ledger_cash(contract,quote,at):
+    from zero_dte.models import EngineState, Settings
+    from zero_dte.rules import evaluate_contracts
+    state=EngineState(settings=Settings(estimated_fee_per_side=.05),realized=-198.9,day_start_realized=-198.9)
+    q=quote.model_copy(update={'bid':.01,'ask':.01})
+    selected,summary=evaluate_contracts([contract],{contract.symbol:q},direction='long',spot=715,
+                                      at=at,state=state)
+    assert selected is not None
+    assert 'cash_exhausted' not in summary.rejection_counts
+    assert summary.thresholds.available_cash == 1.1
+
+
+def test_spread_percentage_boundary_tolerates_binary_roundoff(contract,quote,at):
+    state=EngineState(settings=Settings(max_spread_pct=20))
+    q=quote.model_copy(update={'bid':.09,'ask':.11})
+    chosen,summary=evaluate_contracts([contract],{contract.symbol:q},direction='long',spot=715,at=at,state=state)
+    assert chosen is not None and 'spread_pct' not in summary.rejection_counts

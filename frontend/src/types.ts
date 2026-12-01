@@ -162,7 +162,7 @@ export type Snapshot = {
     entry_price: number; entry_spot: number | null; entry_time: string; trailing_active: boolean;
     break_even_active: boolean; high_bid: number;
     last_bid: number | null; settings: Settings; config_version: number};
-  order: null | {symbol: string; side: string; status: string; limit_price: number};
+  order: null | {client_id?: string; symbol: string; side: string; status: string; limit_price: number};
 };
 
 export type MarketSnapshot = Pick<Snapshot,

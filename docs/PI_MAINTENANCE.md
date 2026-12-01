@@ -3,7 +3,10 @@
 ## Active study boundary
 
 Keep all implementation-hashed changes on isolated branches until the registered study's
-last scheduled session finishes and the original worker produces its final report.
+last scheduled session finishes and the original worker produces its final report,
+unless the operator explicitly authorizes early retirement. For early retirement, record
+the decision and timestamp separately and preserve all existing incomplete/scheduled
+session labels; do not claim the full registered study completed.
 Do not replace incomplete dates or interpret invalid pairs as evidence for either trail.
 Archive the protocol, nested amendments, captures, results, source commit, image IDs and
 implementation hash together; checksum the archive and verify replay with the original

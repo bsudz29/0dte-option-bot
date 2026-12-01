@@ -5,13 +5,14 @@ import json
 from collections import defaultdict
 from dataclasses import dataclass, field
 from datetime import date, datetime, time, timedelta
+from typing import cast
 
 from .backtest import ReplayStore
 from .broker import ReplayBroker
 from .engine import Engine, EntrySetup, MinuteCoordinator
 from .feed_recovery import EXIT_QUOTE_POLICY
 from .indicator import BiasIndicator
-from .models import Bar, Contract, EngineState, Quote, money
+from .models import Bar, Contract, EngineState, Quote, Symbol, money
 from .rules import (
     ET,
     choose_contract,
@@ -22,6 +23,7 @@ from .rules import (
     session_times,
 )
 from .shadow_models import ShadowPacket, ShadowProtocol
+from .storage import Store
 
 ARMS = ("5", "8")
 
@@ -128,7 +130,7 @@ class ShadowEngine(Engine):
 class Arm:
     def __init__(self, protocol: ShadowProtocol, key: str):
         broker = ShadowBroker()
-        self.engine = ShadowEngine(ReplayStore(), broker)
+        self.engine = ShadowEngine(cast(Store, ReplayStore()), broker)
         self.broker = broker
         s = broker.state = self.engine.state
         s.settings = protocol.baseline.model_copy(deep=True, update={"trailing_distance_pct": float(key)})
@@ -164,11 +166,11 @@ class PairedShadowRunner:
         self.sessions = {day: Session(day, "initial" if i < 10 else "heldout")
                          for i, day in enumerate(protocol.session_dates)}
         for session in self.sessions.values():
-            start, end, _ = session_times(datetime.fromisoformat(session.day).replace(tzinfo=ET), protocol.baseline)
+            start, end, _ = self._window(datetime.fromisoformat(session.day).replace(tzinfo=ET))
             session.expected_minutes = int((end - start).total_seconds() // 60)
             session.enabled_symbols = tuple(protocol.baseline.enabled_symbols)
         self.active: Session | None = None
-        self.contracts: dict[str, list[Contract]] = {}
+        self.contracts: dict[Symbol, list[Contract]] = {}
         self.contract_dates: dict[str, str] = {}
         self.quotes: dict[str, Quote] = {}
         self.quote_sequence: dict[str, int] = {}
@@ -274,7 +276,10 @@ class PairedShadowRunner:
             s.feed_quality = self.quality
 
     def _window(self, at: datetime):
-        return session_times(at, self.protocol.baseline)
+        window = session_times(at, self.protocol.baseline)
+        if window is None:
+            raise ValueError("Scheduled study day has no exchange session")
+        return window
 
     def _finish(self, session: Session):
         if session.status == "scheduled":
@@ -304,6 +309,8 @@ class PairedShadowRunner:
             if day > today or session.status not in {"scheduled", "active"}:
                 continue
             close = session_close(date.fromisoformat(day))
+            if close is None:
+                raise ValueError("Scheduled study day has no exchange session")
             if day < today or at >= close:
                 self._finish(session)
                 continue
@@ -349,8 +356,21 @@ class PairedShadowRunner:
                     result.update(c.symbol for c in self._eligible(arm, setup, self.observed_at))
         return result
 
-    def _real_book(self, quote: Quote | None, at: datetime) -> bool:
-        return bool(quote and quote.quality == "real" and quote.valid
+    def ordered_needed_contracts(self) -> list[str]:
+        held = self.held_contracts()
+        distances = {}
+        if self.active and self.observed_at:
+            for arm in self.arms.values():
+                for setup in arm.pending:
+                    for contract in self._eligible(arm, setup, self.observed_at):
+                        distance = abs(contract.strike / setup.bar.close - 1)
+                        distances[contract.symbol] = min(distances.get(contract.symbol, float("inf")), distance)
+        return sorted(held) + sorted(self.needed_contracts() - held,
+                                     key=lambda symbol: (distances.get(symbol, float("inf")), symbol))
+
+    def _real_book(self, quote: Quote | None, at: datetime, *, for_exit=False) -> bool:
+        return bool(quote and quote.quality == "real"
+                    and (quote.valid_for_exit if for_exit else quote.valid)
                     and quote.fresh(at, self.protocol.baseline.quote_max_age_seconds))
 
     def _coverage(self, arm: Arm, setup: EntrySetup, books: dict[str, Quote], at: datetime) -> bool:
@@ -365,6 +385,8 @@ class PairedShadowRunner:
 
     async def _rank(self, arm: Arm, packet: ShadowPacket):
         engine, s = arm.engine, arm.engine.state
+        if self.active is None:
+            return
         at = packet.observed_at
         for batch in arm.coordinator.ready(packet.elapsed, s.settings.enabled_symbols, s.settings_revision):
             if batch:
@@ -415,11 +437,11 @@ class PairedShadowRunner:
                 setup = await engine.on_bar(bar, at, [], {}, entries=entries, defer_entry=True)
                 if not entries or market.last_bar is prev:
                     continue
-                if (market.bias.ready and window[0] <= bar.available_at < window[1]
+                if (self.active is not None and window is not None and market.bias.ready and window[0] <= bar.available_at < window[1]
                     and 0 <= (at - bar.available_at).total_seconds() <= 30):
                     self.active.minutes[symbol].add(bar.available_at)
                 if ((s.position or s.order) and market.previous_qualifying and market.entry_signal
-                        and window[0] <= at < window[1] and (at - bar.available_at).total_seconds() <= 30):
+                        and window is not None and window[0] <= at < window[1] and (at - bar.available_at).total_seconds() <= 30):
                     engine.score.busy += 1
                     # Test all other entry gates against an otherwise identical unoccupied lane.
                     idle = s.model_copy(update={"order": None, "position": None})
@@ -484,14 +506,14 @@ class PairedShadowRunner:
     def _held_quote_coverage(self, at: datetime):
         if self.active:
             for symbol in self.held_contracts():
-                if not self._real_book(self.quotes.get(symbol), at):
+                if not self._real_book(self.quotes.get(symbol), at, for_exit=True):
                     self.active.reasons.add("Held contract or working order lacked a fresh executable quote")
 
     async def _manage(self, arm: Arm, packet: ShadowPacket, updates: dict[str, Quote]):
         at = packet.observed_at
         engine, s = arm.engine, arm.engine.state
         order = s.order
-        if order and (quote := updates.get(order.symbol)) and self._real_book(quote, at):
+        if order and (quote := updates.get(order.symbol)) and self._real_book(quote, at, for_exit=order.side == "sell"):
             limit_at = order.created_at + timedelta(milliseconds=self.protocol.latency_ms)
             working = arm.broker.orders.get(order.client_id)
             if working and not working.terminal and at >= limit_at and quote.timestamp >= limit_at:
@@ -500,12 +522,12 @@ class PairedShadowRunner:
                 if marketable:
                     arm.broker.fill(order.client_id, fill, at)
         asset = s.position.contract.symbol if s.position else (order.symbol if order else None)
-        book = self.quotes.get(asset)
-        valid = self._real_book(book, at)
-        if asset and valid:
+        book = self.quotes.get(asset) if asset is not None else None
+        valid = self._real_book(book, at, for_exit=bool(s.position or (order and order.side == "sell")))
+        if asset and book and valid:
             if s.position or (order and arm.broker.orders[order.client_id].filled_qty):
                 engine.peak_bid = max(engine.peak_bid, book.bid)
-        await engine.manage({asset: book} if valid else {}, at)
+        await engine.manage({asset: book} if valid and asset is not None and book is not None else {}, at)
         engine.score.mark(money(s.equity - self.protocol.starting_equity))
         if len(arm.broker.orders) > 64:
             arm.broker.orders = {key: o for key, o in arm.broker.orders.items()

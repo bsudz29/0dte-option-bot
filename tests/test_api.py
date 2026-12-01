@@ -264,3 +264,17 @@ def test_session_cutoffs_are_exposed_and_validated_on_save(client):
         assert save(**clocks).status_code == 422
     assert client.app.state.store.queued() == []
     assert save(entry_end="15:30", flatten_time="15:45").status_code == 202
+
+
+def test_recovery_command_requires_auth_csrf_and_exact_client_id(client):
+    identifier = str(uuid.uuid4())
+    body = {'id':identifier,'kind':'recover_unknown','client_id':'zdt-unresolved'}
+    assert client.post('/api/commands', json=body).status_code == 401
+    headers = login(client)
+    assert client.post('/api/commands', json=body).status_code == 403
+    response = client.post('/api/commands', json=body, headers=headers)
+    assert response.status_code == 202
+    assert response.json()['payload'] == '{"client_id":"zdt-unresolved"}'
+    assert client.post('/api/commands', json=body, headers=headers).status_code == 202
+    assert client.post('/api/commands', json={**body,'client_id':'different'},headers=headers).status_code == 409
+    assert client.post('/api/commands', json={'id':str(uuid.uuid4()),'kind':'recover_unknown'},headers=headers).status_code == 422

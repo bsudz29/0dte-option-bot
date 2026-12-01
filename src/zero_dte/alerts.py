@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+from typing import Literal, cast
 
 import httpx
 
@@ -32,7 +33,8 @@ class WebhookAlerts:
         self._provider = None
         self._started_at = None
         self._last_success_at = self._last_failure_at = None
-        self._last_failure_reason = None
+        self._last_failure_reason: Literal["Invalid configuration", "HTTP transport unavailable", "Delivery failed",
+            "Queue full", "Shutdown deadline", "Worker stopped", "Status unavailable"] | None = None
         self._degraded = False
         self._in_flight = False
         self.delivered = self.failed = self.dropped = 0
@@ -82,7 +84,8 @@ class WebhookAlerts:
                 log.warning("Webhook alerts disabled: HTTP transport unavailable")
         return self
 
-    def _failure(self, reason: str):
+    def _failure(self, reason: Literal["Invalid configuration", "HTTP transport unavailable", "Delivery failed",
+        "Queue full", "Shutdown deadline", "Worker stopped", "Status unavailable"]):
         self._last_failure_at = now_utc()
         self._last_failure_reason = reason
         self._degraded = True
@@ -91,7 +94,7 @@ class WebhookAlerts:
         stopped = self._worker is not None and self._worker.done()
         status = "disabled" if not self._configured else (
             "degraded" if self._degraded or stopped else "healthy" if self.delivered else "untested")
-        return AlertStatus(status=status, provider=self._provider, started_at=self._started_at,
+        return AlertStatus(status=status, provider=cast(Literal["discord", "telegram", "ntfy", "generic"] | None, self._provider), started_at=self._started_at,
             last_success_at=self._last_success_at, last_failure_at=self._last_failure_at,
             last_failure_reason="Worker stopped" if stopped else self._last_failure_reason,
             delivered=self.delivered, failed=self.failed, dropped=self.dropped,
@@ -198,6 +201,7 @@ class WebhookAlerts:
                 self._queue.task_done()
             try:
                 async with asyncio.timeout(1):
-                    await self._transport.aclose()
+                    if self._transport is not None:
+                        await self._transport.aclose()
             except Exception:
                 log.warning("Webhook transport close failed")

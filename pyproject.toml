@@ -45,8 +45,3 @@ select = ["E4", "E7", "E9", "F", "I", "B", "ASYNC"]
 
 [tool.ruff.lint.flake8-bugbear]
 extend-immutable-calls = ["fastapi.Depends"]
-
-# Compatibility baseline: remove when the isolated engine fixes land after the study.
-[tool.ruff.lint.per-file-ignores]
-"src/zero_dte/engine.py" = ["B007"]
-"src/zero_dte/feed_recovery.py" = ["ASYNC109"]

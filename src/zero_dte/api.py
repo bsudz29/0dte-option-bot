@@ -6,6 +6,7 @@ import hmac
 import json
 import os
 import secrets
+import threading
 import time
 import uuid
 from collections import OrderedDict
@@ -19,7 +20,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import Field
 
 from .backtest import dataset_path
-from .http_limits import MAX_REQUEST_BODY_BYTES, RequestBodyLimitMiddleware
+from .http_limits import MAX_REQUEST_BODY_BYTES, SECURITY_HEADERS, RequestBodyLimitMiddleware
 from .models import MarketState, Model, Settings, now_utc
 from .rules import ET, entry_alignment, session_close
 from .shadow_runtime import read_status as shadow_status
@@ -33,6 +34,7 @@ class Login(Model):
 class CommandRequest(Model):
     id: uuid.UUID
     kind: str
+    client_id: str | None = Field(default=None, min_length=1, max_length=64)
 
 
 class SettingsRequest(Model):
@@ -98,35 +100,30 @@ def create_app(directory: str | Path | None = None, *, password: str | None = No
     app.add_middleware(RequestBodyLimitMiddleware)
     app.state.store = store
     attempts: OrderedDict[str, list[float]] = OrderedDict()
+    attempts_lock = threading.Lock()
     sse_clients = 0
     secure = os.getenv("COOKIE_SECURE", "false").lower() == "true"
     low_memory = os.getenv("PI_LOW_MEMORY", "true").lower() == "true"
 
     @app.middleware("http")
     async def security(request: Request, call_next):
+        response = None
         try:
             length = int(request.headers.get("content-length", "0"))
+            if length < 0:
+                response = JSONResponse({"detail": "Invalid content length"}, status_code=400)
+            elif length > MAX_REQUEST_BODY_BYTES:
+                response = JSONResponse({"detail": "Request too large"}, status_code=413)
         except ValueError:
-            return Response(status_code=400)
-        if length < 0:
-            return Response(status_code=400)
-        if length > MAX_REQUEST_BODY_BYTES:
-            return JSONResponse({"detail": "Request too large"}, status_code=413,
-                headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff",
-                         "X-Frame-Options": "DENY"})
-        if request.method not in {"GET", "HEAD"}:
+            response = JSONResponse({"detail": "Invalid content length"}, status_code=400)
+        if response is None and request.method not in {"GET", "HEAD"}:
             origin = request.headers.get("origin")
             if origin and urlsplit(origin).netloc != request.headers.get("host"):
-                return Response("Cross-origin request denied", status_code=403)
-        response = await call_next(request)
-        response.headers["X-Content-Type-Options"] = "nosniff"
-        response.headers["Referrer-Policy"] = "same-origin"
-        response.headers["X-Frame-Options"] = "DENY"
-        response.headers["Content-Security-Policy"] = (
-            "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
-            "img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'"
-        )
-        if request.url.path.startswith("/api/"):
+                response = JSONResponse({"detail": "Cross-origin request denied"}, status_code=403)
+        if response is None:
+            response = await call_next(request)
+        response.headers.update(SECURITY_HEADERS)
+        if request.url.path.startswith("/api/") or response.status_code >= 400:
             response.headers["Cache-Control"] = "no-store"
         return response
 
@@ -152,17 +149,18 @@ def create_app(directory: str | Path | None = None, *, password: str | None = No
     def login(body: Login, request: Request, response: Response):
         address = request.client.host if request.client else "unknown"
         now = time.monotonic()
-        recent = [t for t in attempts.get(address, []) if now - t < 300]
-        attempts[address] = recent
-        attempts.move_to_end(address)
-        if len(attempts) > 1024:
-            attempts.popitem(last=False)
-        if len(recent) >= 10:
-            raise HTTPException(429, "Too many attempts; try again in five minutes")
-        if not hmac.compare_digest(hashlib.sha256(body.password.encode()).digest(), expected_password):
-            attempts[address].append(now)
-            raise HTTPException(401, "Incorrect password")
-        attempts.pop(address, None)
+        with attempts_lock:
+            recent = [t for t in attempts.get(address, []) if now - t < 300]
+            attempts[address] = recent
+            attempts.move_to_end(address)
+            if len(attempts) > 1024:
+                attempts.popitem(last=False)
+            if len(recent) >= 10:
+                raise HTTPException(429, "Too many attempts; try again in five minutes")
+            if not hmac.compare_digest(hashlib.sha256(body.password.encode()).digest(), expected_password):
+                attempts[address].append(now)
+                raise HTTPException(401, "Incorrect password")
+            attempts.pop(address, None)
         token, csrf = secrets.token_urlsafe(32), secrets.token_urlsafe(32)
         with store.connection() as db:
             db.execute("DELETE FROM sessions WHERE expires_at<?", (now_utc().isoformat(),))
@@ -320,10 +318,13 @@ def create_app(directory: str | Path | None = None, *, password: str | None = No
 
     @app.post("/api/commands", status_code=202, dependencies=[Depends(authenticate)])
     def command(body: CommandRequest):
-        if body.kind not in {"pause", "resume", "flatten"}:
+        if body.kind not in {"pause", "resume", "flatten", "recover_unknown"}:
             raise HTTPException(422, "Unknown command")
+        if (body.kind == "recover_unknown") != (body.client_id is not None):
+            raise HTTPException(422, "Only order recovery requires a client_id")
         try:
-            return store.command(str(body.id), body.kind, {})
+            return store.command(str(body.id), body.kind,
+                                 {"client_id": body.client_id} if body.client_id else {})
         except ValueError as error:
             raise HTTPException(409, str(error)) from error
 
@@ -341,21 +342,21 @@ def create_app(directory: str | Path | None = None, *, password: str | None = No
 
     @app.post("/api/commands/{identifier}/withdraw", dependencies=[Depends(authenticate)])
     def withdraw_command(identifier: uuid.UUID):
-        identifier = str(identifier)
+        identifier_text = str(identifier)
         query = "SELECT id,kind,status,result,created_at,updated_at FROM commands WHERE id=?"
         with store.connection() as db:
             # Serialize with submission: either preserve an accepted command or reserve
             # its identity as nonqueued, preventing a delayed original from applying.
             db.execute("BEGIN IMMEDIATE")
-            row = db.execute(query, (identifier,)).fetchone()
+            row = db.execute(query, (identifier_text,)).fetchone()
             if row is None:
                 stamp = now_utc().isoformat()
                 db.execute(
                     "INSERT INTO commands VALUES(?,?,'{}','rejected',?,?,?)",
-                    (identifier, "withdrawn", "Withdrawn before submission; late requests are blocked",
+                    (identifier_text, "withdrawn", "Withdrawn before submission; late requests are blocked",
                      stamp, stamp),
                 )
-                row = db.execute(query, (identifier,)).fetchone()
+                row = db.execute(query, (identifier_text,)).fetchone()
         return {**dict(row), "withdrawn": row["kind"] == "withdrawn"}
 
     @app.put("/api/settings", status_code=202, dependencies=[Depends(authenticate)])

@@ -64,8 +64,9 @@ class DiagnosticEvents:
         except TimeoutError:
             log.warning('Entry diagnostics shutdown deadline reached')
         finally:
-            self._worker.cancel()
-            await asyncio.gather(self._worker, return_exceptions=True)
+            if self._worker is not None:
+                self._worker.cancel()
+                await asyncio.gather(self._worker, return_exceptions=True)
             while not self._queue.empty():
                 self._queue.get_nowait()
                 self.dropped += 1

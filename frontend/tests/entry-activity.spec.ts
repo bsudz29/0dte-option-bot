@@ -1,4 +1,4 @@
-import { expect, test } from '@playwright/test';
+import { expect, test } from './fixtures';
 
 test('entry activity explains gate outcomes, overlapping failures, and conditional quote comparisons', async ({page}) => {
   test.setTimeout(60000);

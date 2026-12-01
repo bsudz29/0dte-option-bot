@@ -42,16 +42,20 @@ def estimate_greeks(*, spot: float, strike: float, mid: float, kind: str, at: da
                     maturity: datetime | None, rate: float = 0.,
                     dividend_yield: float = 0.) -> GreekEstimate:
     """Invert the quoted midpoint, then report signed delta at that annualized IV."""
-    rate, dividend_yield = _finite(rate), _finite(dividend_yield)
-    assumptions = GreekEstimate(rate=rate, dividend_yield=dividend_yield)
-    spot, strike, mid = _finite(spot), _finite(strike), _finite(mid)
-    if spot is None or strike is None or mid is None or min(spot, strike, mid) <= 0:
+    checked_rate, checked_yield = _finite(rate), _finite(dividend_yield)
+    assumptions = GreekEstimate(rate=checked_rate, dividend_yield=checked_yield)
+    checked_spot, checked_strike, checked_mid = _finite(spot), _finite(strike), _finite(mid)
+    if (checked_spot is None or checked_strike is None or checked_mid is None
+        or min(checked_spot, checked_strike, checked_mid) <= 0):
         return replace(assumptions, reason="Spot, strike and midpoint must be finite and positive")
     if kind not in ("call", "put"):
         return replace(assumptions, reason="Option type must be call or put")
-    if rate is None or dividend_yield is None or dividend_yield < 0:
+    spot, strike, mid = checked_spot, checked_strike, checked_mid
+    if checked_rate is None or checked_yield is None or checked_yield < 0:
         return replace(assumptions, reason="Invalid rate or dividend yield")
-    if any(not isinstance(t, datetime) or t.utcoffset() is None for t in (at, maturity)):
+    rate, dividend_yield = checked_rate, checked_yield
+    if (not isinstance(at, datetime) or not isinstance(maturity, datetime)
+        or at.utcoffset() is None or maturity.utcoffset() is None):
         return replace(assumptions, reason="Valuation and maturity need timezone-aware timestamps")
 
     remaining = (maturity.astimezone(UTC) - at.astimezone(UTC)).total_seconds()

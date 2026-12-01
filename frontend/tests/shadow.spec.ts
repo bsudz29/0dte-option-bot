@@ -1,4 +1,4 @@
-import { expect, test } from '@playwright/test';
+import { expect, test } from './fixtures';
 
 test('paired trail study shows coverage, frozen rules and held-out results without trading controls', async ({page}) => {
   test.setTimeout(60000);

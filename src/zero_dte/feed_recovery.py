@@ -5,6 +5,9 @@ import asyncio
 from asyncio import sleep as quote_clock_sleep
 from contextlib import contextmanager
 from contextvars import ContextVar
+from typing import Literal
+
+import httpx
 
 from .models import now_utc
 
@@ -50,6 +53,8 @@ def exit_read_active():
 def failure_category(error):
     if isinstance(error, MarketDataError):
         return error.category
+    if isinstance(error, httpx.HTTPStatusError) and error.response.status_code in {401, 403}:
+        return "unauthorized" if error.response.status_code == 401 else "entitlement"
     if isinstance(error, TimeoutError) or "Timeout" in type(error).__name__:
         return "timeout"
     if type(error).__name__ in {"ConnectError", "ReadError", "WriteError", "RemoteProtocolError"}:
@@ -64,8 +69,8 @@ async def read_exit_quotes(engine, primary, fallback, shadow, *, primary_timeout
         return {}
     symbol = position.contract.symbol
 
-    async def load(reader, timeout, stage):
-        async with asyncio.timeout(timeout):
+    async def load(reader, request_budget, stage):
+        async with asyncio.timeout(request_budget):
             books = await reader([symbol])
             quote = books.get(symbol)
             at = now_utc()
@@ -81,7 +86,7 @@ async def read_exit_quotes(engine, primary, fallback, shadow, *, primary_timeout
             at = now_utc()
         if quote is None:
             raise MarketDataError("No held-contract quote", operation="exit_quotes", category="missing_quote")
-        if quote.symbol != symbol or not quote.valid:
+        if quote.symbol != symbol or not quote.valid_for_exit:
             raise MarketDataError("Invalid held-contract book", operation="exit_quotes", category="invalid_quote")
         if quote.quality != "real" and (stage == "fallback" or not engine.allow_indicative):
             raise MarketDataError("Closing quote is not real market data", operation="exit_quotes", category="quote_quality")
@@ -116,3 +121,26 @@ async def read_exit_quotes(engine, primary, fallback, shadow, *, primary_timeout
     state.error = "Exit quote feeds unavailable; awaiting fresh real bid"
     # Let manage() reconcile/poll working orders and retain unresolved exposure.
     return {}
+
+
+async def probe_backup_feed(fallback, symbol: str) -> tuple[Literal["healthy", "degraded"], str | None]:
+    """Observe backup health without touching trading state or gating exposure."""
+    try:
+        async with asyncio.timeout(3):
+            quotes = await fallback.quotes([symbol])
+        quote = quotes.get(symbol)
+        if (quote is None or quote.symbol != symbol or quote.quality != "real"
+                or not quote.valid_for_exit or not quote.fresh(now_utc(), 10)):
+            return "degraded", "No fresh executable real backup quote"
+        return "healthy", None
+    except httpx.HTTPStatusError as error:
+        if error.response.status_code == 403:
+            try:
+                message = str(error.response.json().get("message", "")).lower()
+            except (ValueError, AttributeError):
+                message = ""
+            return "degraded", ("OPRA agreement is not signed" if "agreement" in message and "signed" in message
+                                else "Backup feed access denied (HTTP 403)")
+        return "degraded", f"Backup feed HTTP {error.response.status_code}"
+    except Exception as error:
+        return "degraded", f"Backup feed {failure_category(error)}"

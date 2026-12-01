@@ -1,4 +1,4 @@
-import {expect, Page, test} from '@playwright/test';
+import {expect, Page, test} from './fixtures';
 
 async function signIn(page: Page) {
   await page.goto('/');
@@ -339,4 +339,41 @@ test('withdrawal can beat an in-flight retry and its late refusal cannot restore
   await expect(page.getByRole('region', {name:'Unconfirmed requests'})).toHaveCount(0);
   await expect(page.getByRole('button', {name:'Resume bot', exact:true})).toBeEnabled();
   expect((await (await page.request.get('/api/status')).json()).paused).toBe(true);
+});
+
+test('withdrawing settings clears their submission marker and preserves later edits as stale', async ({page}) => {
+  let original: {id:string} | undefined;
+  await page.route('**/api/settings', async route => {
+    if (!original) {
+      original = route.request().postDataJSON();
+      return route.abort('failed');
+    }
+    return route.continue();
+  });
+  await signIn(page);
+  const initial = await (await page.request.get('/api/status')).json();
+  try {
+  await page.getByRole('button', {name:'Strategy', exact:true}).click();
+  await page.getByLabel('Maximum position premium').fill('55');
+  await page.getByRole('button', {name:'Save settings', exact:true}).click();
+  await page.getByRole('button', {name:'Withdraw settings request', exact:true}).click();
+  await expect(page.getByRole('status')).toContainText('Request withdrawn');
+  await page.getByLabel('Maximum position premium').fill('56');
+  const session = await (await page.request.get('/api/session')).json();
+  const state = await (await page.request.get('/api/status')).json();
+  await page.request.put('/api/settings', {headers:{'X-CSRF-Token':session.csrf}, data:{
+    id:crypto.randomUUID(), expected_version:state.settings_revision,
+    settings:{...state.settings,max_premium:55},
+  }});
+  await expect(page.getByText('Settings changed in another session. Reset edits to load the latest version.')).toBeVisible();
+  await expect(page.getByLabel('Maximum position premium')).toHaveValue('56');
+  await expect(page.getByRole('button', {name:'Save settings', exact:true})).toBeDisabled();
+  } finally {
+    const session = await (await page.request.get('/api/session')).json();
+    const current = await (await page.request.get('/api/status')).json();
+    await page.request.put('/api/settings', {headers:{'X-CSRF-Token':session.csrf},data:{
+      id:crypto.randomUUID(),expected_version:current.settings_revision,settings:initial.settings,
+    }});
+    await expect.poll(async () => (await (await page.request.get('/api/status')).json()).settings.max_premium).toBe(initial.settings.max_premium);
+  }
 });
