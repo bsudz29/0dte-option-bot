@@ -82,6 +82,9 @@ async def test_discovery_failure_retries_after_five_seconds_even_with_empty_bars
     engine = Engine(store, broker)
     engine.state.last_bar = Bar(timestamp=at - timedelta(minutes=1), open=715, high=716,
                                 low=714, close=715, volume=100)
+    engine.state.backup_feed_status = 'degraded'
+    engine.state.backup_feed_error = 'OPRA agreement is not signed'
+    engine.state.backup_feed_checked_at = at
     engine.persist()
     moment = at
     scans = []
@@ -107,6 +110,9 @@ async def test_discovery_failure_retries_after_five_seconds_even_with_empty_bars
     await asyncio.wait_for(module.run_engine(store, broker, Data(), stop), 2)
     assert len(scans) == 2
     assert 5 <= (scans[1] - scans[0]).total_seconds() <= 7
+    saved = store.load_state()
+    assert saved.backup_feed_status == 'disabled'
+    assert saved.backup_feed_error is None and saved.backup_feed_checked_at is None
 
 
 async def test_invalid_multiplier_metadata_is_skipped_without_guessing(at):

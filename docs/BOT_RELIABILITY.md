@@ -45,9 +45,9 @@ or inconsistent evidence retains the intent. Recovery never submits/cancels orde
 leaves entries paused. A command acknowledgment confirms the recovery action, not a
 new trade. A later unexpected execution still requires broker reconciliation.
 
-OPRA backup health is informational: unknown until a known contract can be probed,
-then checked asynchronously every ten minutes while flat. It never gates entries or
-startup management. Authentication errors are sanitized. Provider IDs are persisted;
+The live service uses a single selected market-data provider. The Pi uses Robinhood
+only, with no automatic OPRA fallback or entitlement probes. Backup status is disabled
+and obsolete probe errors are cleared. Provider IDs are persisted;
 legacy positions warm their mappings outside the closing quote deadline.
 
 Study capture improvements sort eligible quote demand near ATM and record auxiliary
