@@ -69,6 +69,7 @@ python3 scripts/pi-memory.py finish
 `/boot/firmware/cmdline.before-bot-memory.txt` before changing one parameter. `reboot`
 repeats broker/ledger checks and stops the flat engine gracefully. `finish` verifies
 Docker memory/swap support and actual cgroup limits (160 MiB API, 224 MiB engine),
+including the 64 MiB reporter limit when the optional monitor is running,
 health, accounting and unchanged settings before restoring the original pause state.
 A newer operator command prevents automatic restoration. Existing maintenance state
 is never overwritten automatically; inspect `backups/host-memory.json` after an
