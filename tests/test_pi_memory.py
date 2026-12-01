@@ -45,3 +45,14 @@ def test_boot_apply_requires_physical_recovery_confirmation(monkeypatch):
     monkeypatch.setattr(maintenance.os, "geteuid", lambda: 0)
     with pytest.raises(AssertionError, match="Physical recovery"):
         maintenance.apply({"stage": "prepared"}, False)
+
+
+def test_zero_limits_discarded_by_docker_require_container_recreation():
+    containers = {service: {"HostConfig": {"Memory": 0}} for service in maintenance.LIMITS}
+    assert maintenance.limits_need_recreation(containers)
+    for service, limit in maintenance.LIMITS.items():
+        containers[service]["HostConfig"]["Memory"] = limit
+    assert not maintenance.limits_need_recreation(containers)
+    containers["engine"]["HostConfig"]["Memory"] = 999
+    with pytest.raises(AssertionError, match="unexpected configured limit"):
+        maintenance.limits_need_recreation(containers)
