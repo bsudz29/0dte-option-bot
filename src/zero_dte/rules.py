@@ -241,11 +241,11 @@ def _assess_quote(contract: Contract, q: Quote | None, at: datetime,
     sample.premium, sample.planned_loss = premium, planned_loss
     if spread > limits.max_spread_absolute + 1e-9:
         failures.append("spread_absolute")
-    if sample.spread_pct > limits.max_spread_pct:
+    if sample.spread_pct > limits.max_spread_pct + 1e-9:
         failures.append("spread_pct")
-    if premium > limits.max_premium:
+    if Decimal(str(premium)) > Decimal(str(limits.max_premium)):
         failures.append("premium_cap")
-    if premium + fees > limits.available_cash:
+    if Decimal(str(premium)) + Decimal(str(fees)) > Decimal(str(limits.available_cash)):
         failures.append("cash_exhausted")
     if planned_loss > limits.remaining_loss_budget + 1e-9:
         failures.append("loss_budget")
@@ -263,7 +263,7 @@ def evaluate_contracts(
         max_spread_pct=c.max_spread_pct, max_strike_distance_pct=c.max_strike_distance_pct,
         quote_max_age_seconds=c.quote_max_age_seconds, estimated_fee_per_side=c.estimated_fee_per_side,
         initial_stop_pct=c.initial_stop_pct, exit_buffer_cents=c.exit_buffer_cents,
-        available_cash=200 + state.realized, remaining_loss_budget=c.daily_loss_limit + state.day_pnl,
+        available_cash=money(200 + state.realized), remaining_loss_budget=c.daily_loss_limit + state.day_pnl,
     )
     eligible, exclusions = _contract_universe(contracts, direction=direction, spot=spot, at=at,
                                                state=state, symbol=symbol)

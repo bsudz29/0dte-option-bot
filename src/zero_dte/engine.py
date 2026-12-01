@@ -22,6 +22,7 @@ from .indicator import BiasIndicator
 from .models import (
     AlertStatus,
     Bar,
+    Bias,
     ChartIndicatorPoint,
     Contract,
     EntryResearch,
@@ -158,6 +159,7 @@ class Engine:
         self.stop = stop
         self.confirmed_broker_flat = False
         self.retry_verified = None
+        self.retry_verified_at = 0.0
         self.retry_needs_reconcile = False
         self.state, raw = store.load()
         self.confirmed_broker_flat = bool(self.state.position and self.state.position.broker_flat_confirmed)
@@ -389,6 +391,7 @@ class Engine:
             return False
         s = self.state
         s.reconciled = False
+        self.retry_verified = None
         if s.position:
             symbol = s.position.contract.symbol
             self.confirmed_broker_flat = (positions.get(symbol, 0) == 0
@@ -406,17 +409,8 @@ class Engine:
             elif s.order.definitive_refusal:
                 s.order.status = "rejected"
                 self.apply_order(s.order)
-            elif s.order.status == "intent" and s.order.side == "sell":
-                # Retrying this exact durable client ID cannot create a new intent.
-                await self.submit_intent()
-                return False
             else:
-                s.order.status = "unknown"
-                s.order.unknown_since = s.order.unknown_since or now_utc()
-                s.paused = True
-                s.pause_reason = "Unresolved entry intent; broker reconciliation required" if (
-                    s.order.side == "buy") else "Unresolved closing intent; broker reconciliation required"
-                self.persist()
+                self.mark_order_unknown()
                 raise RuntimeError(s.pause_reason)
         if s.order and s.order.status in {"stopped", "suspended", "done_for_day", "replaced"}:
             s.paused = True
@@ -443,6 +437,7 @@ class Engine:
         s.reconciled = True
         if s.position and not open_orders:
             self.retry_verified = (s.position.entry_time, s.position.exit_rejections)
+            self.retry_verified_at = monotonic()
         if s.error and not s.error.startswith(("Primary exit quotes unavailable", "Exit quote feeds unavailable",
                                               "Closing order rejected")):
             s.error = None
@@ -451,8 +446,23 @@ class Engine:
 
     async def reconcile(self):
         self.state.reconciled = False
+        self.retry_verified = None
         async with asyncio.timeout(6):
             return await self.apply_broker_observation(await self.observe_broker())
+
+    def mark_order_unknown(self):
+        s = self.state
+        if s.order is None:
+            return
+        s.order.status = "unknown"
+        s.order.unknown_since = s.order.unknown_since or now_utc()
+        s.paused, s.reconciled = True, False
+        self.retry_verified = None
+        s.pause_reason = ("Unresolved entry intent; broker reconciliation required" if s.order.side == "buy"
+                          else "Unresolved closing intent; broker reconciliation required")
+        if s.order.side == "sell" and s.position:
+            s.position.closing_reason = s.position.closing_reason or s.order.reason or "Closing intent unresolved"
+        self.persist()
 
     async def recover_unknown(self, client_id: str):
         s = self.state
@@ -534,6 +544,9 @@ class Engine:
                 self.notify(message)
             return
         if order.terminal:
+            if order.side == "sell":
+                self.retry_verified = None
+                self.retry_needs_reconcile = True
             notify_rejection = False
             self.record_diagnostic("order_terminal", order.model_dump(mode="json"))
             if order.side == "buy":
@@ -609,10 +622,11 @@ class Engine:
             else:
                 # A timeout or duplicate-client-ID response may precede lookup visibility.
                 raise
-        except (httpx.TransportError, TimeoutError):
-            order.status = "unknown"
-            order.unknown_since = order.unknown_since or now_utc()
-            s.reconciled = False
+        except Exception:
+            # A malformed success response is just as ambiguous as a timeout.
+            # Keep the durable identity and make operator recovery reachable.
+            if s.order is not None and s.order.client_id == order.client_id:
+                self.mark_order_unknown()
             raise
         finally:
             self.persist()
@@ -629,6 +643,8 @@ class Engine:
                 raise ValueError("Entry signal has changed or exhausted its attempt budget")
             signal.attempts += 1
             signal.retry_pending = False
+        if side == "sell":
+            self.retry_verified = None  # Each approval is consumed by one submission.
         s.order = Order(
             signal_id=signal_id, entry_spot=entry_spot, entry_research=entry_research,
             execution_quote=execution_quote,
@@ -656,8 +672,9 @@ class Engine:
                 s.order.status = "rejected"
                 self.apply_order(s.order)
                 return
-            s.reconciled = False
+            self.mark_order_unknown()
             s.error = "Broker order not yet found; outcome unresolved"
+            self.persist()
             return
         if order.symbol != s.order.symbol or order.side != s.order.side:
             raise RuntimeError("Broker order identity mismatch")
@@ -708,7 +725,8 @@ class Engine:
             if reset:
                 self.indicators[symbol] = BiasIndicator(new)
                 market.last_bar, market.bars, market.indicator_points = None, [], []
-                market.bias.ready = False
+                market.bias = Bias()
+                market.skip_reason = "Indicator settings changed; waiting for warm-up"
                 market.entry_research = None
                 market.forming_candle, market.live_quote = None, None
             else:
@@ -1096,11 +1114,16 @@ class Engine:
                         self._persist_heartbeat(at)
                         return
                     if poll:
+                        self.retry_verified = None
                         async with asyncio.timeout(6):
                             positions = await self.broker.positions()
                             orders = await self.broker.open_orders()
                         if positions == {p.contract.symbol: 1} and not orders:
                             self.retry_verified = (p.entry_time, p.exit_rejections)
+                            self.retry_verified_at = monotonic()
+                    if self.retry_verified is not None and monotonic() - self.retry_verified_at > 5:
+                        self.retry_verified = None
+                        self.retry_needs_reconcile = True
                     if self.retry_verified != (p.entry_time, p.exit_rejections):
                         s.reconciled = False
                         s.error = "Closing retry awaiting matching broker exposure and no open orders"
@@ -1254,6 +1277,7 @@ async def _run_engine(store: Store, broker: Broker, provider, stop: asyncio.Even
                         cancel_task = launch(cancel_bounded(cancel))
                 except Exception as error:
                     s.reconciled = False
+                    engine.retry_verified = None
                     engine.record_diagnostic("order_poll_failure", {"category": failure_category(error)})
                 poll_task = None
             if reconcile_task is not None and reconcile_task.done():
@@ -1266,6 +1290,7 @@ async def _run_engine(store: Store, broker: Broker, provider, stop: asyncio.Even
                     s.reconciled = False
                     if not s.error or not s.error.startswith(("Primary exit quotes", "Exit quote feeds")):
                         s.error = f"{type(error).__name__}: broker reconciliation required"
+                    engine.retry_verified = None
                     reconcile_failures += 1
                     next_reconcile = monotonic() + min(15, 2 ** min(reconcile_failures, 4))
                     engine.record_diagnostic("reconciliation_failure", {"category": failure_category(error)})

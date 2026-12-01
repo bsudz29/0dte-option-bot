@@ -212,3 +212,91 @@ async def test_resume_in_later_batch_cannot_undo_flatten(tmp_path, at):
     with store.connection() as db:
         row = db.execute('SELECT status,result FROM commands WHERE id=?', (resume,)).fetchone()
     assert row['status'] == 'rejected' and 'predates' in row['result']
+
+
+async def test_conflicting_observation_revokes_retry_approval(tmp_path, contract, quote, at):
+    broker = ReplayBroker()
+    engine = Engine(Store(tmp_path), broker)
+    await filled_entry(engine, broker, contract, at)
+    p = engine.state.position
+    p.closing_reason, p.exit_rejections = 'Initial stop', 1
+    p.next_exit_retry_at = at + timedelta(seconds=2)
+    await engine.reconcile()
+    assert engine.retry_verified is not None
+    await broker.submit(Order(client_id='manual-close',symbol=contract.symbol,side='sell',
+        limit_price=.49,created_at=at,updated_at=at))
+    with pytest.raises(RuntimeError, match='Untracked'):
+        await engine.reconcile()
+    await engine.manage({contract.symbol:quote},at+timedelta(seconds=3),poll=False)
+    assert engine.state.order is None
+    assert len(await broker.open_orders()) == 1
+    assert engine.retry_verified is None
+
+
+async def test_retry_approval_expires_and_is_consumed(tmp_path, contract, quote, at, monkeypatch):
+    import zero_dte.engine as module
+    clock = 100.0
+    monkeypatch.setattr(module, 'monotonic', lambda:clock)
+    broker = ReplayBroker()
+    engine = Engine(Store(tmp_path), broker)
+    await filled_entry(engine, broker, contract, at)
+    p = engine.state.position
+    p.closing_reason, p.exit_rejections = 'Initial stop', 1
+    p.next_exit_retry_at = at
+    await engine.reconcile()
+    clock += 6
+    await engine.manage({contract.symbol:quote},at,poll=False)
+    assert engine.state.order is None and engine.retry_verified is None
+    await engine.reconcile()
+    await engine.manage({contract.symbol:quote},at,poll=False)
+    assert engine.state.order.side == 'sell' and engine.retry_verified is None
+
+
+async def test_malformed_submit_response_is_recoverable_unknown(tmp_path, contract, at):
+    class InvalidResponse(ReplayBroker):
+        async def submit(self, order):
+            raise ValueError('Invalid JSON in success response')
+    broker = InvalidResponse()
+    engine = Engine(Store(tmp_path),broker)
+    with pytest.raises(ValueError):
+        await engine.place(contract,'buy',.5,at,'entry')
+    identifier = engine.state.order.client_id
+    assert engine.state.order.status == 'unknown' and engine.state.paused
+    await engine.recover_unknown(identifier)
+    assert engine.state.order is None and engine.state.paused
+
+
+@pytest.mark.parametrize('side',['buy','sell'])
+async def test_live_restart_missing_intent_becomes_recoverable_unknown(tmp_path, contract, at, monkeypatch, side):
+    import zero_dte.engine as module
+    from zero_dte.models import Position, Settings
+    clock = at
+    broker, store, stop = ReplayBroker(), Store(tmp_path), asyncio.Event()
+    state = store.load_state()
+    state.order_contract = contract
+    state.order = Order(client_id='saved-intent',symbol=contract.symbol,side=side,
+        limit_price=.5,created_at=at,updated_at=at)
+    if side == 'sell':
+        state.position = Position(contract=contract,entry_price=.5,entry_time=at,
+            entry_fee=.03,settings=Settings(),config_version=1)
+        broker.held[contract.symbol] = 1
+    store.save(state,{})
+    class Data:
+        name,quality='test','real'
+        async def bars(self,*args):
+            stop.set()
+            return []
+        async def quotes(self,*args):
+            return {}
+    original_sleep = asyncio.sleep
+    async def advance(_):
+        nonlocal clock
+        clock += timedelta(seconds=20)
+        await original_sleep(.001)
+    monkeypatch.setattr(module,'now_utc',lambda:clock)
+    monkeypatch.setattr(module.asyncio,'sleep',advance)
+    result = await asyncio.wait_for(module.run_engine(store,broker,Data(),stop),2)
+    assert result.state.order.status == 'unknown' and result.state.paused
+    assert result.state.order.client_id == 'saved-intent' and not broker.orders
+    await result.recover_unknown('saved-intent')
+    assert result.state.order is None

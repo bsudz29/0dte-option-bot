@@ -24,6 +24,7 @@ from .models import (
     Quote,
     SpotQuote,
     Symbol,
+    finite_number,
     now_utc,
 )
 from .rules import ET
@@ -108,11 +109,19 @@ class AlpacaData:
             response.raise_for_status()
             raw = response.json()
             for item in raw.get("option_contracts", []):
+                try:
+                    if isinstance(item.get("size"), bool):
+                        continue
+                    size = finite_number(item.get("size"))
+                    if size <= 0 or not size.is_integer():
+                        continue
+                except (ValueError, TypeError):
+                    continue  # Unknown multiplier metadata must never be guessed.
                 result.append(Contract(
                     symbol=item["symbol"], underlying=item.get("underlying_symbol", symbol),
                     expiration=item["expiration_date"],
                     strike=float(item["strike_price"]), kind=item["type"],
-                    multiplier=int(float(item.get("size", 100))),
+                    multiplier=int(size),
                     tradable=item.get("tradable", False), known_at=at,
                 ))
             if not raw.get("next_page_token"):
@@ -246,6 +255,12 @@ class RobinhoodData:
                     await self.ready.wait()
                 if self.connection_error or self.session is None:
                     raise RuntimeError(self.connection_error or "Robinhood connection unavailable")
+            except asyncio.CancelledError:
+                # The owner task exits its own AnyIO contexts. A canceled quote
+                # caller must not await that potentially slow cleanup before fallback.
+                self.finished.set()
+                self._pending_reconnect = self.session
+                raise
             except BaseException:
                 await self._disconnect_locked()
                 raise

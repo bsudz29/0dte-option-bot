@@ -45,9 +45,12 @@ async def test_recovered_sell_intent_keeps_managing_existing_exposure(tmp_path, 
     broker.held[contract.symbol] = 1
     store.save(state, {})
     restored = Engine(store, broker)
-    await restored.reconcile()
+    with pytest.raises(RuntimeError, match="Unresolved closing intent"):
+        await restored.reconcile()
     assert restored.state.order.client_id == "durable-exit"
-    assert broker.orders["durable-exit"].side == "sell"
+    assert restored.state.order.status == "unknown"
+    assert restored.state.position.closing_reason
+    assert not broker.orders
 
 
 async def test_prior_day_warmup_cannot_recreate_yesterdays_signal(tmp_path, at, contract, quote):

@@ -120,7 +120,7 @@ async def test_both_providers_route_history_spot_and_contracts(tmp_path, at, sym
         assert request.url.params["underlying_symbols"] == symbol
         return httpx.Response(200, json={"option_contracts": [{"symbol": contract.symbol,
             "underlying_symbol": symbol, "expiration_date": str(at.date()),
-            "strike_price": "100", "type": "call", "tradable": True}]})
+            "strike_price": "100", "type": "call", "tradable": True, "size": "100"}]})
     alpaca = AlpacaData("key", "secret", transport=httpx.MockTransport(handler))
     assert (await alpaca.spot_quote(symbol=symbol)).symbol == symbol
     assert (await alpaca.bars(at-timedelta(minutes=2), at, symbol=symbol))[0].symbol == symbol

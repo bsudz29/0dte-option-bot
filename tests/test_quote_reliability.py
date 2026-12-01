@@ -107,3 +107,33 @@ async def test_discovery_failure_retries_after_five_seconds_even_with_empty_bars
     await asyncio.wait_for(module.run_engine(store, broker, Data(), stop), 2)
     assert len(scans) == 2
     assert 5 <= (scans[1] - scans[0]).total_seconds() <= 7
+
+
+async def test_invalid_multiplier_metadata_is_skipped_without_guessing(at):
+    base={'symbol':'SPY261119C00715000','underlying_symbol':'SPY','expiration_date':at.date().isoformat(),
+          'strike_price':'715','type':'call','tradable':True}
+    rows=[{**base,'size':size} for size in (None,True,'100.5','NaN','0','100','200')]
+    provider=AlpacaData('key','secret',transport=httpx.MockTransport(
+        lambda _:httpx.Response(200,json={'option_contracts':rows})))
+    try:
+        result=await provider.contracts(715,at)
+        assert [c.multiplier for c in result] == [100,200]
+    finally:
+        await provider.close()
+
+
+async def test_canceled_connection_start_does_not_wait_for_owner_cleanup(tmp_path,monkeypatch):
+    import asyncio
+    provider=RobinhoodData(tmp_path)
+    release=asyncio.Event()
+    async def connection():
+        await provider.finished.wait()
+        await release.wait()
+    monkeypatch.setattr(provider,'_connection',connection)
+    try:
+        with pytest.raises(TimeoutError):
+            await asyncio.wait_for(provider.start(),.02)
+        assert provider.connection_task is not None and not provider.connection_task.done()
+    finally:
+        release.set()
+        await provider.close()
