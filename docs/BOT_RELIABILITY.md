@@ -86,3 +86,31 @@ protocol, amendment chain, captures, reports, source and executable image with c
 Record retirement separately; do not relabel incomplete or remaining scheduled sessions
 as valid. Disable capture and the old worker before engine deployment. No new study is
 registered automatically.
+
+## Entry controls and replay follow-ups
+
+Live entry quote selection and the account read run in one bounded background task,
+leaving heartbeats, operator commands, reconciliation and exit management responsive.
+The loop consumes its result after applying broker observations and fresh bars. It
+rechecks settings/signal identity, entry gates, candle age and quote freshness before
+the serialized order submission. Account reads have a six-second timeout; preparation
+has the existing 30-second setup lifetime as its upper bound.
+
+A new durable buy intent and queued operator commands share SQLite's write lock. A
+command already committed wins admission and preserves the unused signal attempt.
+Commands arriving after that claim are checked again immediately before the broker
+POST; an unsent buy can be canceled locally. Commands arriving after the POST begins
+use ordinary in-flight order cancellation and reconciliation. Pause acknowledgment
+is never a guarantee that an already-submitted order cannot fill.
+
+A qualifying signal with zero attempts stays eligible on the next fresh qualifying
+candle after warmup, pause, cooldown or another position temporarily blocks it. The
+existing two-attempt budget still applies. Break-even protection arms only after its
+activation threshold and a buffered executable limit strictly above the fee-inclusive
+break-even tick; the activation quote cannot also trigger that stop. These repairs
+do not enable break-even or alter any saved risk/strategy settings.
+
+Normalized replay accepts fresh, executable bid-only books while holding or selling,
+and still requires a valid two-sided book for buys. Missing/stale bids continue to
+invalidate coverage. `scripts/bot start` also starts the monitoring service when both
+private monitor credentials are configured, including after an explicit stop.

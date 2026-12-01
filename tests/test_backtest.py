@@ -169,3 +169,32 @@ async def test_replay_detects_unobserved_quote_gap_while_exposed(tmp_path, at, c
     result = await run_backtest(write_dataset(tmp_path, records), Settings(max_entries_per_day=5))
     assert result['trade_count'] == 5
     assert result['coverage']['gaps'] > 0 and result['pnl'] is None
+
+
+async def test_replay_accepts_bid_only_held_and_sell_books_but_requires_ask_to_buy(
+    tmp_path, at, contract, quote
+):
+    records = complete_records(at, contract, quote)
+    settings = Settings(max_entries_per_day=1)
+    baseline = await run_backtest(write_dataset(tmp_path, records), settings)
+    assert baseline["trade_count"] == 1 and baseline["valid_options_pnl"]
+    trade = baseline["trades"][0]
+    entry, exit_at = [datetime.fromisoformat(trade[key]) for key in ("entry_time", "exit_time")]
+    bid_only = 0
+    for row in records:
+        if row["kind"] == "quote" and entry < datetime.fromisoformat(row["at"]) <= exit_at:
+            row["quote"].update(ask=0, ask_size=0)
+            bid_only += 1
+    assert bid_only > 1  # Includes observations while held and the closing fill.
+    result = await run_backtest(write_dataset(tmp_path, records), settings)
+    assert result["coverage"]["gaps"] == 0
+    assert result["valid_options_pnl"] and not result["coverage"]["open_exposure"]
+    assert result["trade_count"] == 1 and result["pnl"] == baseline["pnl"]
+    for key in ("entry_time", "exit_time", "entry_price", "exit_price", "fees", "reason", "settings"):
+        assert result["trades"][0][key] == trade[key]
+    for row in records:
+        if row["kind"] == "quote":
+            row["quote"].update(ask=0, ask_size=0)
+    invalid_entry = await run_backtest(write_dataset(tmp_path, records), settings)
+    assert invalid_entry["trade_count"] == 0
+    assert invalid_entry["coverage"]["gaps"] > 0 and invalid_entry["pnl"] is None

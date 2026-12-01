@@ -17,6 +17,15 @@ case "${1:-help}" in
     ;;
   start)
     docker compose up -d --build api engine
+    if python3 -c 'import shlex,sys; values={};
+for line in open(".env"):
+ parts=shlex.split(line,comments=True)
+ if parts and parts[0]=="export": parts=parts[1:]
+ if len(parts)==1 and "=" in parts[0]:
+  key,value=parts[0].split("=",1);values[key]=value
+sys.exit(not all(values.get(key) for key in ("MONITOR_TOKEN","MONITOR_PING_URL")))' ; then
+      docker compose --profile monitoring up -d --no-build monitor
+    fi
     if [ -f data/shadow/protocol.json ] && python3 -c 'import shlex,sys; values=[shlex.split(line.split("=",1)[1],comments=True) for line in open(".env") if line.split("=",1)[0].strip() in ("SHADOW_EXPERIMENT_ENABLED","export SHADOW_EXPERIMENT_ENABLED")]; sys.exit(not values or not values[-1] or values[-1][0].lower() != "true")' ; then
       docker compose --profile experiment up -d shadow
     fi

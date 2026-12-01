@@ -53,7 +53,7 @@ from .rules import (
     session_close,
 )
 from .shadow_live import LiveShadowTap
-from .storage import Store
+from .storage import EntryCommandPending, Store
 from .timing import MAX_SETUP_AGE_SECONDS, RANKING_WINDOW_SECONDS, bar_poll_bucket
 
 log = logging.getLogger(__name__)
@@ -587,12 +587,15 @@ class Engine:
         s = self.state
         order = s.order
         if order is None:
-            return
-        if order.side == "buy" and self.stop is not None and self.stop.is_set():
+            return False
+        if order.side == "buy" and (
+            (self.stop is not None and self.stop.is_set())
+            or (isinstance(self.store, Store) and self.store.has_pending_commands())
+        ):
             # No POST has started for this durable intent: local cancellation is certain.
             order.status = "canceled"
             self.apply_order(order)
-            return
+            return False
         try:
             result = await self.broker.submit(order)
             result.reason, result.signal_id = order.reason, order.signal_id
@@ -631,6 +634,7 @@ class Engine:
             raise
         finally:
             self.persist()
+        return True
 
     async def place(self, contract: Contract, side: Literal["buy", "sell"], price: float, at: datetime, reason: str,
                     *, signal_id: str | None = None, entry_spot: float | None = None,
@@ -638,11 +642,14 @@ class Engine:
         s = self.state
         if s.order:
             raise RuntimeError("Cannot place another order while an order is unresolved")
+        original_retry = False
+        signal = None
         if side == "buy" and signal_id is not None:
             signal = self.market(contract.underlying).entry_signal
             if signal is None or signal.id != signal_id or signal.attempts >= 2:
                 raise ValueError("Entry signal has changed or exhausted its attempt budget")
             signal.attempts += 1
+            original_retry = signal.retry_pending
             signal.retry_pending = False
         if side == "sell":
             self.retry_verified = None  # Each approval is consumed by one submission.
@@ -654,9 +661,18 @@ class Engine:
             created_at=at, updated_at=at, reason=reason,
         )
         s.order_contract = contract
-        self.persist()  # Durable before the external write.
+        try:
+            self.persist()  # Durable before the external write; commands win the DB claim.
+        except EntryCommandPending:
+            s.order, s.order_contract = None, None
+            if signal is not None:
+                signal.attempts -= 1
+                signal.retry_pending = original_retry
+            self.market(contract.underlying).skip_reason = "Operator command pending; entry deferred"
+            self.persist()
+            return False
         self.store.record("order", s.order.model_dump(mode="json"))
-        await self.submit_intent()
+        return await self.submit_intent()
 
     async def poll_order(self, at: datetime):
         if self.state.order:
@@ -829,7 +845,7 @@ class Engine:
         tracked_setup = EntrySetup(bar, tracking.id, market.bias.conviction,
             market.bias.direction, s.config_version) if (
                 signal and tracking and tracking.attempts < 2
-                and (not was_qualifying or tracking.retry_pending)) else None
+                and (not was_qualifying or tracking.attempts == 0 or tracking.retry_pending)) else None
         if (at - bar.available_at).total_seconds() > 30:
             market.skip_reason = "Delayed candle; recording only"
             if tracked_setup:
@@ -846,7 +862,7 @@ class Engine:
             return
         entry_signal = market.entry_signal
         if (not signal or entry_signal is None
-            or (was_qualifying and not entry_signal.retry_pending)):
+            or (was_qualifying and entry_signal.attempts > 0 and not entry_signal.retry_pending)):
             market.skip_reason = "Waiting for a new qualifying signal"
             return
         if entry_signal.attempts >= 2:
@@ -966,6 +982,14 @@ class Engine:
     async def enter_setups(self, setups: list[EntrySetup], at: datetime,
                            contracts: dict[Symbol, list[Contract]], quotes: dict[str, Quote],
                            *, quote_loader=None):
+        winner = await self.select_candidate(setups, at, contracts, quotes, quote_loader=quote_loader)
+        if winner is not None:
+            await self.submit_candidate(winner, now_utc() if quote_loader is not None else at,
+                                        live=quote_loader is not None)
+
+    async def select_candidate(self, setups: list[EntrySetup], at: datetime,
+                               contracts: dict[Symbol, list[Contract]], quotes: dict[str, Quote],
+                               *, quote_loader=None) -> EntryCandidate | None:
         # Fetch all candidates before selection so provider completion order cannot win.
         prepared = await asyncio.gather(*(self.prepare_candidate(
             setup, at, contracts.get(setup.bar.symbol, []), quotes, quote_loader=quote_loader
@@ -1003,12 +1027,26 @@ class Engine:
                 "candidates": [{"symbol": c.setup.bar.symbol, "conviction": c.setup.conviction,
                                 "spread_pct": c.rank[1] * 100} for c in candidates],
             })
-        await self.submit_candidate(winner, decision_at,
-                                    live=quote_loader is not None)
+        return winner
 
-    async def submit_candidate(self, candidate: EntryCandidate, at: datetime, *, live: bool):
+    async def prepare_live_entry(self, setups: list[EntrySetup], at: datetime,
+                                 contracts: dict[Symbol, list[Contract]], quote_loader):
+        # Only reads run in the background. The loop owns reconciliation and all POSTs.
+        async with asyncio.timeout(MAX_SETUP_AGE_SECONDS):
+            winner = await self.select_candidate(setups, at, contracts, {}, quote_loader=quote_loader)
+            if winner is None:
+                return None
+            async with asyncio.timeout(6):
+                account = await self.broker.account()
+            return winner, account
+
+    async def submit_candidate(self, candidate: EntryCandidate, at: datetime, *, live: bool,
+                               account: dict | None = None):
         s, setup, contract, quote = self.state, candidate.setup, candidate.contract, candidate.quote
         bar, market = setup.bar, self.market(setup.bar.symbol)
+        if live:
+            await self.commands(now_utc())
+            at = now_utc()
         if not self.setup_current(setup):
             self.entry_decision(setup, at, "entry_gate", "blocked", "Signal changed or attempt budget exhausted", contract.symbol)
             return
@@ -1026,7 +1064,9 @@ class Engine:
             self.entry_decision(setup, at, "entry_gate", "blocked", market.skip_reason, contract.symbol)
             return
         try:
-            account = await self.broker.account()
+            if account is None:
+                async with asyncio.timeout(6):
+                    account = await self.broker.account()
         except Exception:
             self.entry_decision(setup, now_utc() if live else at, "broker_gate", "unavailable",
                                 "Broker account request failed", contract.symbol)
@@ -1044,6 +1084,7 @@ class Engine:
             return
         if live:
             # The live account request can cross the cutoff or outlast a quote or bar.
+            await self.commands(now_utc())
             at = now_utc()
             blocked = entry_block(s, at, allow_indicative=self.allow_indicative)
             if blocked:
@@ -1063,10 +1104,12 @@ class Engine:
             self.entry_decision(setup, at, "entry_gate", "blocked", "Signal changed or attempt budget exhausted", contract.symbol)
             return
         try:
-            await self.place(contract, "buy", quote.ask, at,
+            placed = await self.place(contract, "buy", quote.ask, at,
                              f"{s.settings.entry_preset}: {setup.direction}",
                              signal_id=setup.signal_id, entry_spot=bar.close,
                              entry_research=candidate.research, execution_quote=quote)
+            if placed is False:
+                return
         except Exception:
             self.entry_decision(setup, now_utc() if live else at, "submission", "unavailable",
                                 "Order submission requires reconciliation", contract.symbol)
@@ -1203,6 +1246,7 @@ async def _run_engine(store: Store, broker: Broker, provider, stop: asyncio.Even
     cancel_task = None
     next_reconcile = 0.0
     quote_task = None
+    entry_task = None
     quote_cache = {}
     quote_key = None
     mapping_task = None
@@ -1521,16 +1565,26 @@ async def _run_engine(store: Store, broker: Broker, provider, stop: asyncio.Even
                 engine.defer_late_setup(setup, now_utc())
             coordinator.late_setups.clear()
             coordinator.late.clear()
+            # Consume completed reads only after broker observations, exits and new bars.
+            if entry_task is not None and entry_task.done():
+                try:
+                    prepared_entry = entry_task.result()
+                    if prepared_entry is not None and not stop.is_set():
+                        candidate, account = prepared_entry
+                        await engine.submit_candidate(candidate, now_utc(), live=True, account=account)
+                except Exception as error:
+                    engine.record_diagnostic("entry_preparation_failure", {"category": failure_category(error)})
+                    log.error("Entry preparation/submission failed (%s)", type(error).__name__)
+                entry_task = None
             if stop.is_set():
                 coordinator.batches.clear()
             for setups in coordinator.ready(monotonic(), enabled, s.settings_revision):
                 setups = [setup for setup in setups if (
                     polls[setup.bar.symbol].last_contracts is not None
                     and polls[setup.bar.symbol].contracts_distance == s.settings.max_strike_distance_pct)]
-                if setups and not stop.is_set():
-                    await engine.enter_setups(setups, now_utc(),
-                        {symbol: poll.contracts for symbol, poll in polls.items()}, {},
-                        quote_loader=read_quotes)
+                if setups and not stop.is_set() and entry_task is None:
+                    entry_task = launch(engine.prepare_live_entry(setups, now_utc(),
+                        {symbol: list(poll.contracts) for symbol, poll in polls.items()}, read_quotes))
             if not s.connected:
                 s.error = "Market data unavailable for all enabled markets; entries blocked"
             elif s.error and s.reconciled and not s.position:
@@ -1563,7 +1617,8 @@ async def _run_engine(store: Store, broker: Broker, provider, stop: asyncio.Even
         await asyncio.sleep(delay)
     tasks = [task for poll in polls.values()
              for task in (poll.bars_task, poll.contracts_task, poll.live_task) if task]
-    tasks.extend(task for task in (reconcile_task, poll_task, cancel_task, mapping_task, backup_task, quote_task) if task is not None)
+    tasks.extend(task for task in (reconcile_task, poll_task, cancel_task, mapping_task, backup_task,
+                                  quote_task, entry_task) if task is not None)
     for task in tasks:
         task.cancel()
     await asyncio.gather(*tasks, return_exceptions=True)

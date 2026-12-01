@@ -21,6 +21,10 @@ class InvalidJournalCursor(ValueError):
     pass
 
 
+class EntryCommandPending(RuntimeError):
+    """An operator command committed before a new buy intent could be claimed."""
+
+
 class Store:
     """Short WAL transactions. Engine is the only writer of trading state."""
 
@@ -94,11 +98,19 @@ class Store:
 
     def save(self, state: EngineState, indicator: dict, *, trade: dict | None = None):
         stamp = now_utc().isoformat()
+        payload, indicators = state.model_dump_json(), json_text(indicator)
         with self.connection() as db:
+            if state.order and state.order.side == "buy" and state.order.status == "intent":
+                db.execute("BEGIN IMMEDIATE")
+                row = db.execute("SELECT json_extract(payload,'$.order.client_id') FROM state WHERE id=1").fetchone()
+                if (not row or row[0] != state.order.client_id) and db.execute(
+                    "SELECT 1 FROM commands WHERE status='queued' LIMIT 1"
+                ).fetchone():
+                    raise EntryCommandPending("Operator command takes precedence over new entry")
             db.execute(
                 "INSERT INTO state VALUES(1,?,?,?) ON CONFLICT(id) DO UPDATE SET "
                 "payload=excluded.payload,indicator=excluded.indicator,updated_at=excluded.updated_at",
-                (state.model_dump_json(), json_text(indicator), stamp),
+                (payload, indicators, stamp),
             )
             if trade:
                 db.execute("INSERT OR IGNORE INTO trades VALUES(?,?,?)",
@@ -138,6 +150,10 @@ class Store:
                 "SELECT * FROM commands WHERE status='queued' "
                 "ORDER BY CASE WHEN kind='flatten' THEN 0 ELSE 1 END, created_at, rowid LIMIT 20"
             )]
+
+    def has_pending_commands(self) -> bool:
+        with self.connection() as db:
+            return db.execute("SELECT 1 FROM commands WHERE status='queued' LIMIT 1").fetchone() is not None
 
     def resume_predates_flatten(self, identifier: str) -> bool:
         with self.connection() as db:

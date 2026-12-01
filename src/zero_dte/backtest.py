@@ -121,7 +121,9 @@ async def run_backtest(path: Path, config: Settings, *, latency_ms: int = 250,
         if active_symbol:
             active_quote = quotes.get(active_symbol)
             max_age = (s.position.settings if s.position else config).quote_max_age_seconds
-            if not active_quote or not active_quote.valid or not active_quote.fresh(at, max_age):
+            valid_book = active_quote and (active_quote.valid if s.order and s.order.side == "buy"
+                                          else active_quote.valid_for_exit)
+            if not valid_book or not active_quote or not active_quote.fresh(at, max_age):
                 coverage_gaps += 1
         if len(broker.orders) > 64:
             broker.orders = {k: o for k, o in broker.orders.items() if not o.terminal or (
@@ -155,7 +157,8 @@ async def run_backtest(path: Path, config: Settings, *, latency_ms: int = 250,
                 s.feed_quality = "synthetic"
             quotes[q.symbol] = q
             order = s.order
-            if (order and order.symbol == q.symbol and q.valid and not order.terminal
+            valid_book = q.valid if order and order.side == "buy" else q.valid_for_exit
+            if (order and order.symbol == q.symbol and valid_book and not order.terminal
                 and at >= order.created_at + timedelta(milliseconds=latency_ms)):
                 price = q.ask + slippage if order.side == "buy" else q.bid - slippage
                 marketable = price <= order.limit_price + 1e-9 if order.side == "buy" else (
