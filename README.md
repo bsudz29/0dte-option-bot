@@ -79,9 +79,11 @@ For your Robinhood MCP account, see [standalone OAuth setup](docs/OPERATIONS.md)
 The chat's existing connection does **not** authenticate a Docker container. The
 adapter allows only five market-data tools and stores OAuth tokens locally with
 0600 permissions. A standalone market-hours freshness test is still required before
-using it for scalping evaluation. Alpaca remains the execution broker. Closing quote
-recovery requests Alpaca OPRA explicitly and accepts only real quotes; it requires
-OPRA access and never substitutes the indicative feed. Small future-dated real
+using it for scalping evaluation. Alpaca remains the paper execution broker. The live
+engine uses only the selected market-data provider; the Pi uses Robinhood exclusively.
+It does not construct an Alpaca OPRA backup client or probe a paid data entitlement.
+Without a usable primary bid, reconciliation and working-order management continue,
+while a new priced exit awaits a fresh executable bid. Small future-dated real
 exit quotes wait at most one second for their source time, without rewriting timestamps.
 See [the exit quote and logging repair](docs/EXIT_QUOTE_QUALITY.md).
 

@@ -188,24 +188,31 @@ def finish(meta):
     assert Path("/proc/sys/kernel/random/boot_id").read_text().strip() != meta["boot_id"], "Pi has not rebooted"
     info = json.loads(run("docker", "info", "--format", "{{json .}}"))
     assert info["MemoryLimit"] and info["SwapLimit"], "Docker memory/swap controllers unavailable"
-    report = gate(paused=True, watermark=meta["watermark"])
+    # Reboot deliberately stopped the engine. With unless-stopped it stays stopped
+    # across daemon restart; use the API for fresh broker evidence before activation.
+    report = gate("api", fresh=False, paused=True, watermark=meta["watermark"])
     for key in ["settings", "settings_revision", "config_version", "realized", "session_date", "day_start_realized"]:
         assert report["state"][key] == meta["pre_state"][key], f"{key} changed; review before resuming"
     containers = {}
     for service in LIMITS:
-        cid = run("docker", "compose", "--profile", "monitoring", "ps", "-q", service)
+        flags = ("--all",) if service != "monitor" else ()
+        cid = run("docker", "compose", "--profile", "monitoring", "ps", *flags, "-q", service)
         if service == "monitor" and not cid:
             continue
         containers[service] = json.loads(run("docker", "inspect", cid))[0]
     # Docker discarded the requested limits when these containers were created without
     # controller support. A host reboot alone does not put them back in HostConfig.
-    if limits_need_recreation(containers):
+    if limits_need_recreation(containers) or any(
+        not containers[service]["State"]["Running"] for service in ("api", "engine")
+    ):
+        assert not meta.get("containers_recreated"), "Already activated containers; inspect startup/limits before retrying"
         run("docker", "compose", "--profile", "monitoring", "up", "-d", "--no-deps",
             "--no-build", "--force-recreate", *containers)
         meta["containers_recreated"] = True
         write(STATE, meta)
         print("Applied configured limits to new containers. Entries remain paused. Wait for health/reconciliation, then run finish again.")
         return
+    gate(paused=True, watermark=meta["watermark"])
     limits = {}
     for service, obj in containers.items():
         expected = LIMITS[service]

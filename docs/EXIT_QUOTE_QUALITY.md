@@ -1,5 +1,12 @@
 # Exit quote quality and daily recording repair
 
+Historical record: the original study used the fallback policy below. On December 1,
+2026, after that study was archived, the operator chose Robinhood-only live market
+data. The live service no longer creates an Alpaca OPRA fallback or probes its
+entitlement. Alpaca remains the paper order broker. Quote freshness, bid validation,
+reconciliation and working-order handling still apply. Use the archived executable
+to reproduce the original study; no replacement study starts automatically.
+
 The November 24 audit found that strict future-timestamp rejection was switching closing management to modified indicative quotes when real Robinhood timestamps were less than one second ahead of the receiver clock. Returned bids disagreed enough to change two observed initial-stop decisions. This was separate from dashboard delivery lag.
 
 ## Quote policy

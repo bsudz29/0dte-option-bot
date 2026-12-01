@@ -80,7 +80,10 @@ memory-controller support (their HostConfig.Memory is zero). On the first `finis
 script recreates these still-paused, flat containers to apply Compose's limits. Wait for
 health/reconciliation and run `finish` again to verify actual cgroups and restore the
 previous pause state. Rebooting the host alone would leave the original containers
-unlimited. Unexpected nonzero limits require manual review.
+unlimited. The flat engine was stopped explicitly before reboot, so its `unless-stopped`
+policy leaves it stopped afterward. `finish` obtains fresh broker evidence through the
+API before recreating/starting it; it does not require a stopped engine to answer the
+initial readiness probe. Unexpected nonzero limits or failed activation require review.
 
 If the Pi cannot boot, restore the saved boot file from physical console/storage.
 If it boots but checks fail, keep entries paused and repair before resuming.

@@ -1352,6 +1352,8 @@ async def _run_engine(store: Store, broker: Broker, provider, stop: asyncio.Even
                 next_backup_probe = monotonic() + 600
             if fallback is None:
                 s.backup_feed_status = "disabled"
+                s.backup_feed_error = None
+                s.backup_feed_checked_at = None
             elif not s.position and backup_task is None:
                 known = next((c.symbol for poll in polls.values() for c in poll.contracts), None)
                 if known and (monotonic() >= next_backup_probe or s.backup_feed_status == "unknown"):
