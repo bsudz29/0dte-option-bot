@@ -5,6 +5,7 @@ import asyncio
 from asyncio import sleep as quote_clock_sleep
 from contextlib import contextmanager
 from contextvars import ContextVar
+from typing import Literal
 
 import httpx
 
@@ -122,7 +123,7 @@ async def read_exit_quotes(engine, primary, fallback, shadow, *, primary_timeout
     return {}
 
 
-async def probe_backup_feed(fallback, symbol: str) -> tuple[str, str | None]:
+async def probe_backup_feed(fallback, symbol: str) -> tuple[Literal["healthy", "degraded"], str | None]:
     """Observe backup health without touching trading state or gating exposure."""
     try:
         async with asyncio.timeout(3):

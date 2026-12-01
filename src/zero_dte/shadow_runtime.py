@@ -17,7 +17,7 @@ from .feed_recovery import EXIT_QUOTE_POLICY, RECOVERY_POLICY
 from .models import now_utc
 from .rules import ET, session_close
 from .shadow_capture import read_new
-from .shadow_models import ShadowPacket, ShadowProtocol, implementation_hash
+from .shadow_models import FrozenSettings, ShadowPacket, ShadowProtocol, implementation_hash
 
 
 def atomic_json(path: Path, value: dict):
@@ -62,7 +62,7 @@ def register(data_dir: Path, *, start: date | None = None, at: datetime | None =
         if session_close(day) is not None:
             dates.append(day.isoformat())
         day += timedelta(days=1)
-    protocol = ShadowProtocol(id=uuid.uuid4().hex, created_at=at, baseline=state.settings,
+    protocol = ShadowProtocol(id=uuid.uuid4().hex, created_at=at, baseline=FrozenSettings.model_validate(state.settings.model_dump()),
                               starting_equity=state.equity, session_dates=tuple(dates))
     root.mkdir(parents=True, exist_ok=True)
     # Exclusive create prevents two registrations from overwriting the preregistration.
@@ -202,6 +202,8 @@ class CaptureReplay:
                 and amendment.get("repaired_implementation_hash") == validation_hash
                 and amendment.get("user_approved") is True
                 and amendment.get("schedule_changed") is False)
+            if not isinstance(amendment, dict):
+                raise ValueError("Experiment implementation changed; a matching approved amendment is required")
             restore = (common and amendment.get("kind") == "shadow_indicator_restore"
                        and amendment.get("parameters_changed") is False)
             prior = amendment.get("prior_amendment", {}) if common else {}
@@ -231,6 +233,8 @@ class CaptureReplay:
                     self.ranking_after = amendment["ranking_window_seconds_after"]
             except (KeyError, TypeError, ValueError):
                 raise ValueError("Invalid amendment approval/cutover clock") from None
+            if not isinstance(recorded_amendment, dict):
+                raise ValueError("An amendment record is required")
             self.amendment = dict(recorded_amendment)
         self.protocol = protocol
         self.runner = PairedShadowRunner(protocol)
@@ -248,7 +252,7 @@ class CaptureReplay:
             self.runner.amend_exit_quotes(self.quote_policy_effective_at)
             self.quote_policy_applied = True
         if self.timing_effective_at and not self.timing_applied and at >= self.timing_effective_at:
-            self.runner.amend_ranking(self.ranking_after, self.timing_effective_at)
+            self.runner.amend_ranking(self.ranking_after if self.ranking_after is not None else 10.0, self.timing_effective_at)
             self.timing_applied = True
         self.sequence += 1
         frame = ShadowPacket(run_id=self.protocol.id, sequence=self.sequence,

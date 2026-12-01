@@ -196,3 +196,10 @@ def test_cent_cash_boundary_uses_rounded_ledger_cash(contract,quote,at):
     assert selected is not None
     assert 'cash_exhausted' not in summary.rejection_counts
     assert summary.thresholds.available_cash == 1.1
+
+
+def test_spread_percentage_boundary_tolerates_binary_roundoff(contract,quote,at):
+    state=EngineState(settings=Settings(max_spread_pct=20))
+    q=quote.model_copy(update={'bid':.09,'ask':.11})
+    chosen,summary=evaluate_contracts([contract],{contract.symbol:q},direction='long',spot=715,at=at,state=state)
+    assert chosen is not None and 'spread_pct' not in summary.rejection_counts

@@ -142,7 +142,7 @@ class LiveShadowTap:
         if hasattr(provider, "session") and provider.session is None:
             return
 
-        async def collect():
+        async def collect() -> None:
             started = monotonic()
             try:
                 now = now_utc()

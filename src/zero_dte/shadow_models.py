@@ -23,7 +23,13 @@ class _FrozenPayload(dict):
     def _readonly(self, *_args, **_kwargs):
         raise TypeError("Shadow observation payload is immutable")
 
-    __setitem__ = __delitem__ = clear = pop = popitem = setdefault = update = __ior__ = _readonly
+    __setitem__ = __delitem__ = clear = pop = popitem = __ior__ = _readonly
+
+    def setdefault(self, key, default=None):
+        self._readonly()
+
+    def update(self, *args, **kwargs):
+        self._readonly()
 
     def __deepcopy__(self, _memo):
         return self
@@ -58,7 +64,14 @@ class ShadowProtocol(Model):
     session_dates: tuple[str, ...] = Field(min_length=20, max_length=20)
     latency_ms: Literal[250] = 250
     slippage: Literal[0] = 0
-    ranking_window_seconds: Literal[0.75, 10.0] = RANKING_WINDOW_SECONDS
+    ranking_window_seconds: float = Field(default=RANKING_WINDOW_SECONDS, strict=True)
+
+    @field_validator("ranking_window_seconds")
+    @classmethod
+    def ranking_window(cls, value: float) -> float:
+        if value not in (.75, 10.0):
+            raise ValueError("Unsupported ranking window")
+        return value
     implementation_hash: str = Field(default_factory=implementation_hash, pattern=r"^[a-f0-9]{64}$")
 
     @field_validator("baseline", mode="before")

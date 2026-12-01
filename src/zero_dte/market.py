@@ -14,6 +14,7 @@ from mcp import ClientSession
 from mcp.client.auth import OAuthClientProvider
 from mcp.client.streamable_http import streamable_http_client
 from mcp.shared.auth import OAuthClientInformationFull, OAuthClientMetadata, OAuthToken
+from pydantic import AnyUrl
 
 from .feed_recovery import RECOVERY_POLICY, MarketDataError, exit_read_active, failure_category
 from .models import (
@@ -96,7 +97,7 @@ class AlpacaData:
             params["page_token"] = token
         raise ValueError("Bar pagination exceeded safe bound")
 
-    async def contracts(self, spot, at, *, max_distance_pct=5, symbol: Symbol = "SPY"):
+    async def contracts(self, spot, at, *, max_distance_pct: float = 5, symbol: Symbol = "SPY"):
         lower, upper = strike_bounds(spot, max_distance_pct)
         day = at.astimezone(ET).date()
         params = {"underlying_symbols": symbol, "expiration_date": day.isoformat(),
@@ -178,8 +179,8 @@ class FileTokenStorage:
         raw = self.read().get("client")
         return OAuthClientInformationFull.model_validate(raw) if raw else None
 
-    async def set_client_info(self, info):
-        self.write("client", info)
+    async def set_client_info(self, client_info: OAuthClientInformationFull):
+        self.write("client", client_info)
 
 
 _auxiliary_read = ContextVar("auxiliary_market_read", default=False)
@@ -225,7 +226,7 @@ class RobinhoodData:
         self.auth = OAuthClientProvider(
             server_url=self.url,
             client_metadata=OAuthClientMetadata(
-                client_name="SPY paper bot market data", redirect_uris=["http://localhost:8765/callback"],
+                client_name="SPY paper bot market data", redirect_uris=[AnyUrl("http://localhost:8765/callback")],
                 grant_types=["authorization_code", "refresh_token"], response_types=["code"],
                 token_endpoint_auth_method="none", scope="internal",
             ),
@@ -427,7 +428,7 @@ class RobinhoodData:
             raise RuntimeError(f"No timestamped {symbol} trade is available")
         return max(candidates, key=lambda quote: quote.timestamp)
 
-    async def contracts(self, spot, at, *, max_distance_pct=5, symbol: Symbol = "SPY"):
+    async def contracts(self, spot, at, *, max_distance_pct: float = 5, symbol: Symbol = "SPY"):
         lower, upper = strike_bounds(spot, max_distance_pct)
         day = at.astimezone(ET).date()
         chains = await self.call("get_option_chains", {"underlying_symbol": symbol})

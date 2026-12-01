@@ -4,6 +4,7 @@ from collections import Counter
 from datetime import date, datetime, timedelta
 from decimal import Decimal
 from functools import lru_cache
+from typing import cast
 from zoneinfo import ZoneInfo
 
 from .diagnostics import ContractEvaluationSummary, ContractSample, ContractThresholds
@@ -76,12 +77,13 @@ def entry_alignment(bias: Bias, bar: Bar | None, settings: Settings | None = Non
     long = bias.direction == "long"
     checks = {}
     if full_alignment:
-        checks["vwap"] = (bar.close > bias.vwap and bias.vwap_slope > 0) if long else (
-            bar.close < bias.vwap and bias.vwap_slope < 0
+        vwap, slope, ema9, ema20, ema50, regression = cast(tuple[float, float, float, float, float, float], trend_values)
+        checks["vwap"] = (bar.close > vwap and slope > 0) if long else (
+            bar.close < vwap and slope < 0
         )
-        checks["ema"] = (bias.ema9 > bias.ema20 > bias.ema50) if long else (
-            bias.ema9 < bias.ema20 < bias.ema50)
-        checks["regression"] = bias.regression_span > 0 if long else bias.regression_span < 0
+        checks["ema"] = (ema9 > ema20 > ema50) if long else (
+            ema9 < ema20 < ema50)
+        checks["regression"] = regression > 0 if long else regression < 0
     if session_pivots:
         structure_key = "session_structure"
         structure = bias.session_structure_direction
@@ -281,15 +283,15 @@ def evaluate_contracts(
         if len(summary.examples) < 3:
             summary.examples.append(sample)
         failures.update(sample.rejection_reasons)
-        if sample.premium is None:
+        if sample.premium is None or sample.spread_absolute is None:
             continue
         summary.fresh_executable_count += 1
         cheapest = summary.cheapest_executable
-        if cheapest is None or sample.premium < cheapest.premium:
+        if cheapest is None or sample.premium < (cheapest.premium if cheapest.premium is not None else float("inf")):
             summary.cheapest_executable = sample
         if "premium_cap" not in sample.rejection_reasons and "cash_exhausted" not in sample.rejection_reasons:
             tightest = summary.tightest_spread_within_budget
-            if tightest is None or sample.spread_absolute < tightest.spread_absolute:
+            if tightest is None or sample.spread_absolute < (tightest.spread_absolute if tightest.spread_absolute is not None else float("inf")):
                 summary.tightest_spread_within_budget = sample
         if not sample.rejection_reasons:
             summary.accepted_count += 1

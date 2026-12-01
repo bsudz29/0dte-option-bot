@@ -10,6 +10,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from time import monotonic
 from types import SimpleNamespace
+from typing import Literal, cast
 
 import httpx
 
@@ -114,7 +115,7 @@ class MinuteCoordinator:
         else:
             # Tasks are inspected in watchlist order, not necessarily arrival order.
             batch.deadline = min(batch.deadline, deadline)
-            excluded = {s for s, arrival in batch.arrivals.items() if arrival > batch.deadline}
+            excluded: set[Symbol] = {s for s, arrival in batch.arrivals.items() if arrival > batch.deadline}
             self.late.update(excluded)
             self.late_setups.extend(s for s in batch.setups if s.bar.symbol in excluded)
             batch.received -= excluded
@@ -293,7 +294,7 @@ class Engine:
             log.warning("Could not build contract diagnostics")
         return selected, summary
 
-    def record_notification(self, identifier: str, kind: str, at: datetime, message: str) -> bool:
+    def record_notification(self, identifier: str, kind: Literal["entry_fill", "exit_fill", "daily_halt"], at: datetime, message: str) -> bool:
         if any(event.id == identifier for event in self.state.notification_events):
             return False
         self.state.notification_events = (self.state.notification_events + [NotificationEvent(
@@ -561,7 +562,7 @@ class Engine:
                         if signal:
                             signal.retry_pending = False
                 elif (order.status in {"canceled", "expired"} and order.filled_qty == 0
-                      and signal and signal.id == order.signal_id and signal.attempts < 2):
+                      and signal and market is not None and signal.id == order.signal_id and signal.attempts < 2):
                     signal.retry_pending = True
                     market.previous_qualifying = False
             elif order.status == "rejected" and s.position:
@@ -631,7 +632,7 @@ class Engine:
         finally:
             self.persist()
 
-    async def place(self, contract: Contract, side: str, price: float, at: datetime, reason: str,
+    async def place(self, contract: Contract, side: Literal["buy", "sell"], price: float, at: datetime, reason: str,
                     *, signal_id: str | None = None, entry_spot: float | None = None,
                     entry_research: EntryResearch | None = None, execution_quote: Quote | None = None):
         s = self.state
@@ -813,7 +814,7 @@ class Engine:
                   or market.entry_signal.config_version != s.config_version):
                 market.entry_signal = EntrySignal(
                     id=f"{bar.symbol}:{market.bias.direction}:{s.config_version}:{bar.timestamp.isoformat()}",
-                    direction=market.bias.direction, config_version=s.config_version,
+                    direction=cast(Literal["long", "short"], market.bias.direction), config_version=s.config_version,
                 )
             market.previous_qualifying = signal
             market.previous_direction = market.bias.direction
@@ -872,6 +873,8 @@ class Engine:
         if not self.setup_current(setup):
             return
         market = self.market(setup.bar.symbol)
+        if market.entry_signal is None:
+            return
         market.entry_signal.retry_pending = True
         market.skip_reason = "Ranking deadline missed; waiting for next qualifying candle"
         self.entry_decision(setup, at, "ranking", "blocked", market.skip_reason)
@@ -939,6 +942,8 @@ class Engine:
             maturity = session_close(contract.expiration)
             estimate = estimate_greeks(spot=setup.bar.close, strike=contract.strike,
                 mid=mid, kind=contract.kind, at=at, maturity=maturity)
+            if estimate.rate is None or estimate.dividend_yield is None:
+                raise ValueError("Research assumptions unavailable")
             result = EntryResearch(at=at, contract_symbol=contract.symbol, spot=setup.bar.close,
                 strike=contract.strike, kind=contract.kind,
                 spot_at=setup.bar.available_at, quote_at=quote.timestamp, mid=mid, maturity=maturity,
