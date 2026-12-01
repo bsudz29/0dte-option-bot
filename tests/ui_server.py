@@ -2,6 +2,7 @@
 import asyncio
 import json
 import math
+import shutil
 import tempfile
 import uuid
 from contextlib import asynccontextmanager
@@ -52,6 +53,8 @@ for i in range(200):
     s.last_bar = bar
 s.heartbeat = now_utc()
 engine.persist()
+baseline_state, baseline_indicators = app.state.store.load()
+fixture_lock = asyncio.Lock()
 (root / "datasets").mkdir()
 (root / "datasets" / "signal-fixture.jsonl").write_text(
     '{"kind":"manifest","schema_version":1,"underlying":"SPY",'
@@ -63,24 +66,25 @@ engine.persist()
 async def lifespan(_):
     async def tick():
         while True:
-            await engine.commands(now_utc())
-            for symbol in s.settings.enabled_symbols:
-                market = engine.market(symbol)
-                if symbol != "SPY" and not market.last_bar:
-                    scale = .85 if symbol == "QQQ" else .35
-                    for original in s.bars:
-                        bar = original.model_copy(update={"symbol": symbol,
-                            **{key: getattr(original, key)*scale for key in ("open", "high", "low", "close")}})
-                        await engine.on_bar(bar, now_utc(), [], {}, entries=False)
-                    market.market_connected = True
-            if not s.position and not s.order and s.flatten_requested:
-                s.flatten_requested = False
-            if live_price is not None:
-                at = now_utc()
-                engine.observe_spot(SpotQuote(price=live_price, timestamp=at,
-                                             source="Browser fixture", quality="synthetic"), at)
-            s.heartbeat = now_utc() - timedelta(seconds=20 if stale_heartbeat else 0)
-            engine.persist()
+            async with fixture_lock:
+                await engine.commands(now_utc())
+                for symbol in s.settings.enabled_symbols:
+                    market = engine.market(symbol)
+                    if symbol != "SPY" and not market.last_bar:
+                        scale = .85 if symbol == "QQQ" else .35
+                        for original in s.bars:
+                            bar = original.model_copy(update={"symbol": symbol,
+                                **{key: getattr(original, key)*scale for key in ("open", "high", "low", "close")}})
+                            await engine.on_bar(bar, now_utc(), [], {}, entries=False)
+                        market.market_connected = True
+                if not s.position and not s.order and s.flatten_requested:
+                    s.flatten_requested = False
+                if live_price is not None:
+                    at = now_utc()
+                    engine.observe_spot(SpotQuote(price=live_price, timestamp=at,
+                                                 source="Browser fixture", quality="synthetic"), at)
+                s.heartbeat = now_utc() - timedelta(seconds=20 if stale_heartbeat else 0)
+                engine.persist()
             await asyncio.sleep(.1)
     task = asyncio.create_task(tick())
     yield
@@ -89,6 +93,24 @@ async def lifespan(_):
 
 
 app.router.lifespan_context = lifespan
+
+
+@app.post("/__test/reset")
+async def reset_fixture():
+    global broker, engine, s, live_price, stale_heartbeat
+    async with fixture_lock:
+        with app.state.store.connection() as db:
+            for table in ("commands", "events", "trades", "jobs", "sessions"):
+                db.execute(f"DELETE FROM {table}")
+        app.state.store.save(baseline_state.model_copy(deep=True), baseline_indicators)
+        broker = ReplayBroker()
+        engine = Engine(app.state.store, broker)
+        engine.state = baseline_state.model_copy(deep=True)
+        s = engine.state
+        live_price, stale_heartbeat = None, False
+        shutil.rmtree(root / "shadow", ignore_errors=True)
+        engine.persist()
+    return {"ok": True}
 
 
 @app.post("/__test/shadow")
@@ -259,6 +281,7 @@ async def bias_case(body: dict):
     moment = now_utc().replace(second=0, microsecond=0)-timedelta(minutes=1)
     name = body["case"]
     s.settings.require_alignment = True
+    s.settings.require_session_pivots = False
     s.last_bar = Bar(timestamp=moment, open=714.9, high=715.2, low=714.8,
                      close=715, volume=100000)
     s.bias = Bias(session_vwap_samples=11, direction="long", conviction=3, trend_level=2, momentum_long=2,

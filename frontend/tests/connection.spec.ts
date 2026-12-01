@@ -1,4 +1,4 @@
-import { expect, test } from '@playwright/test';
+import { expect, test } from './fixtures';
 
 test('delayed stream preserves charts and shows current engine health; real stale health and failed health stay distinct', async ({page}) => {
   test.setTimeout(90000);

@@ -1,4 +1,4 @@
-import { test, expect } from '@playwright/test';
+import { test, expect } from './fixtures';
 
 test('stream refusal reconnects promptly and optional settings retain normal validation', async ({page}) => {
   let refused = false;
@@ -19,4 +19,14 @@ test('stream refusal reconnects promptly and optional settings retain normal val
   await page.getByLabel('Maximum daily entries').fill('');
   await page.getByRole('button', {name:'Save settings',exact:true}).click();
   await expect.poll(async () => (await (await page.request.get('/api/status')).json()).settings.max_entries_per_day).toBeNull();
+});
+
+test('sign out clears local state after the server session expires', async ({page}) => {
+  await page.goto('/');
+  await page.getByLabel('Dashboard password').fill('browser-test-password');
+  await page.getByRole('button', {name:'Open trading desk'}).click();
+  await expect(page.getByRole('button', {name:'Sign out'})).toBeVisible();
+  await page.route('**/api/logout', route => route.fulfill({status:401,json:{detail:'Session expired'}}));
+  await page.getByRole('button', {name:'Sign out'}).click();
+  await expect(page.getByLabel('Dashboard password')).toBeVisible();
 });

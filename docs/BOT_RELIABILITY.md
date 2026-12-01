@@ -16,8 +16,8 @@ tests. Keep real broker credentials and account data out of fixtures and CI.
 
 Closing reasons are durable for every exit trigger. Flatten, daily loss and session
 cutoff can upgrade the reason in that order. Sell rejection retries wait 2, 4, 8,
-then 15 seconds, retaining their schedule across restart. Each replacement requires
-broker evidence matching one held contract and no conflicting open order; outages
+then 15 seconds, retaining their schedule across restart. Each retry after rejection requires
+recent broker evidence matching one held contract and no conflicting open order; outages
 defer rejected-order retries while quote monitoring continues. Other protective exits
 continue through transient reconciliation failures. Zero bids are never executable.
 
@@ -57,3 +57,30 @@ CI checks the runtime lock export, type-checks storage/body-limit boundaries, an
 B/ASYNC lint rules. Two documented engine/feed lint exceptions preserve the registered
 study hash until the isolated engine branch lands. Docker CI builds both architectures,
 then builds the Pi overlay from matching assets and smoke-tests both runtime images.
+
+
+## Follow-up audit repairs
+
+Retry approvals expire after five seconds, are consumed by one submission, and are
+revoked on failed or conflicting broker checks. Missing persisted intents from either
+side become recoverable unknown orders in the live loop. Unexpected submission-response
+parsing failures retain the same durable identity; absence never silently authorizes a
+new order. Clearing an unknown still requires explicit operator recovery and leaves
+entries paused.
+
+Indicator-setting changes clear the complete bias. Invalid option multiplier metadata
+is skipped instead of assumed to be 100. Cash admission uses cent-rounded ledger cash
+and decimal fee comparisons; spread boundaries tolerate binary roundoff. Canceled
+connection startup signals its owner to clean up without delaying quote fallback.
+
+Login throttling is synchronized across request threads, all rejected HTTP responses
+receive the security/cache headers, and an expired session can still sign out locally.
+Exports publish complete gzip files atomically without overwriting an existing dataset;
+temporary sort connections are explicitly closed. Browser fixtures reset independently
+before and after every test. CI now type-checks all source modules.
+
+The operator authorized early study retirement on December 1, 2026. Preserve its original
+protocol, amendment chain, captures, reports, source and executable image with checksums.
+Record retirement separately; do not relabel incomplete or remaining scheduled sessions
+as valid. Disable capture and the old worker before engine deployment. No new study is
+registered automatically.

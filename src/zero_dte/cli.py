@@ -10,9 +10,10 @@ import os
 import queue
 import signal
 import sqlite3
+import tempfile
 import threading
 import webbrowser
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from datetime import timedelta
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
@@ -179,6 +180,24 @@ async def worker():
                 pass
 
 
+@contextmanager
+def atomic_dataset(target: Path):
+    """Publish a complete gzip file without overwriting an existing dataset."""
+    if target.exists():
+        raise FileExistsError(target)
+    descriptor, filename = tempfile.mkstemp(prefix=f".{target.name}.", suffix=".tmp", dir=target.parent)
+    temporary = Path(filename)
+    try:
+        with os.fdopen(descriptor, "wb") as raw:
+            with gzip.open(raw, "wt", encoding="utf-8") as stream:
+                yield stream
+            raw.flush()
+            os.fsync(raw.fileno())
+        os.link(temporary, target)  # Atomic, and refuses a concurrent publisher.
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
 async def fetch_bars(args):
     provider = AlpacaData(os.getenv("ALPACA_API_KEY", ""), os.getenv("ALPACA_SECRET_KEY", ""),
                           stock_feed=os.getenv("ALPACA_STOCK_FEED", "iex"))
@@ -190,7 +209,7 @@ async def fetch_bars(args):
         raise ValueError("Output must be a .jsonl.gz filename")
     output.parent.mkdir(parents=True, exist_ok=True)
     try:
-        with gzip.open(output, "xt") as stream:
+        with atomic_dataset(output) as stream:
             stream.write(json.dumps({"kind": "manifest", "schema_version": 1, "underlying": args.symbol,
                                      "source": f"Alpaca {provider.stock_feed}",
                                      "quote_quality": "none", "complete_quotes": False}) + "\n")
@@ -213,9 +232,11 @@ def export_recordings(args):
     if target.name != args.output or not target.name.endswith(".jsonl.gz"):
         raise ValueError("Output must be a .jsonl.gz filename")
     target.parent.mkdir(parents=True, exist_ok=True)
-    temporary = target.with_suffix(".sort.sqlite3")
+    descriptor, filename = tempfile.mkstemp(prefix=".recording-sort-", suffix=".sqlite3", dir=target.parent)
+    os.close(descriptor)
+    temporary = Path(filename)
     try:
-        with sqlite3.connect(temporary) as db:
+        with closing(sqlite3.connect(temporary)) as db, db:
             db.execute("PRAGMA cache_size=-4096")
             db.execute("CREATE TABLE records(at TEXT, precedence INTEGER, payload TEXT)")
             for path in sorted((root / "recordings").glob("*.jsonl.gz")):
@@ -248,7 +269,7 @@ def export_recordings(args):
                     db.execute("INSERT INTO records VALUES(?,?,?)",
                                (record["at"], 1 if record["kind"] == "quote" else 2,
                                 json.dumps(record)))
-            with gzip.open(target, "xt") as stream:
+            with atomic_dataset(target) as stream:
                 stream.write(json.dumps({"kind": "manifest", "schema_version": 1,
                                          "underlying": args.symbol, "source": "Bot sampled recordings",
                                          "quote_quality": "real", "complete_quotes": False}) + "\n")

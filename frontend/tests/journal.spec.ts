@@ -1,4 +1,4 @@
-import {expect, test} from '@playwright/test';
+import {expect, test} from './fixtures';
 
 test('journal browses beyond 100 records, keeps older pages stable, and refreshes new rows', async ({page}) => {
   const rows = Array.from({length:125},(_,i)=>({id:'record-'+String(i).padStart(3,'0'),payload:{

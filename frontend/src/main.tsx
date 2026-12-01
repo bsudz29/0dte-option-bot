@@ -518,7 +518,7 @@ function App() {
       )}</nav>
       <div className="masthead-status"><span className={`connection ${connected && !updatesDelayed ? '' : 'offline'}`}><i aria-hidden="true"/><span className="connection-text">{!connected ? 'Reconnecting' : updatesDelayed ? 'Updates delayed' : 'Desk connected'}</span></span>
         <span className="paper-label">Paper trading</span>
-        <button className="sign-out" aria-label="Sign out" title="Sign out" onClick={async () => {try {await request('/api/logout', {method: 'POST'}, csrf); setCsrf(null); setData(null);} catch(e) {announce((e as Error).message);}}}><LogOut size={17}/></button>
+        <button className="sign-out" aria-label="Sign out" title="Sign out" onClick={async () => {try {await request('/api/logout', {method: 'POST'}, csrf); setCsrf(null); setData(null);} catch(e) {if (e instanceof HttpError && e.status === 401) {setCsrf(null); setData(null);} else announce((e as Error).message);}}}><LogOut size={17}/></button>
       </div>
     </div></header>
     <main id="main" className="workspace" tabIndex={-1}><div className="page-heading"><div>
