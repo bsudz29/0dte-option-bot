@@ -71,16 +71,18 @@ def test_reports_after_three_failures_recovers_and_retries_delivery(config):
     assert "test-secret" not in config.state_path.read_text()
 
 
-@pytest.mark.parametrize(("payload", "reason"), [
-    (heartbeat(heartbeat=(now_utc() - timedelta(minutes=1)).isoformat()), "engine_stale"),
-    (heartbeat(heartbeat=(now_utc() + timedelta(minutes=1)).isoformat()), "engine_stale"),
-    (heartbeat(heartbeat=None), "heartbeat_invalid"),
-    (heartbeat(connected=False), "engine_not_ready"),
-    (heartbeat(reconciled=False), "engine_not_ready"),
-    (heartbeat(error="Private account diagnostics"), "engine_error"),
-    ({}, "heartbeat_invalid"),
+@pytest.mark.parametrize(("payload_factory", "reason"), [
+    (lambda: heartbeat(heartbeat=(now_utc() - timedelta(minutes=1)).isoformat()), "engine_stale"),
+    (lambda: heartbeat(heartbeat=(now_utc() + timedelta(minutes=1)).isoformat()), "engine_stale"),
+    (lambda: heartbeat(heartbeat=None), "heartbeat_invalid"),
+    (lambda: heartbeat(connected=False), "engine_not_ready"),
+    (lambda: heartbeat(reconciled=False), "engine_not_ready"),
+    (lambda: heartbeat(error="Private account diagnostics"), "engine_error"),
+    (lambda: {}, "heartbeat_invalid"),
 ])
-def test_never_reports_unhealthy_engine_as_success(config, payload, reason):
+def test_never_reports_unhealthy_engine_as_success(config, payload_factory, reason):
+    # Collection may precede execution by more than the 30-second freshness limit.
+    payload = payload_factory()
     def handle(request):
         return httpx.Response(200, json={"api": "ok", "mode": "PAPER"}
                               if request.url.path == "/healthz" else payload)
