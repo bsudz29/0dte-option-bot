@@ -1,4 +1,5 @@
 import importlib.util
+import json
 from pathlib import Path
 
 import pytest
@@ -66,3 +67,41 @@ def test_optional_monitor_limit_is_reapplied_without_requiring_it_to_exist():
     assert maintenance.limits_need_recreation(containers)
     containers["monitor"]["HostConfig"]["Memory"] = maintenance.LIMITS["monitor"]
     assert not maintenance.limits_need_recreation(containers)
+
+
+def test_post_reboot_activation_checks_broker_via_api_before_starting_stopped_engine(tmp_path, monkeypatch):
+    boot_id = tmp_path / "boot-id"
+    boot_id.write_text("after")
+    real_path = Path
+    monkeypatch.setattr(maintenance, "Path", lambda *args: boot_id if args == (
+        "/proc/sys/kernel/random/boot_id",) else real_path(*args))
+    monkeypatch.setattr(maintenance, "STATE", tmp_path / "maintenance.json")
+    state = {key: 12 for key in ["settings", "settings_revision", "config_version", "realized",
+                                "session_date", "day_start_realized"]}
+    meta = {"stage": "reboot_requested", "boot_id": "before", "watermark": 55, "pre_state": state}
+    calls = []
+    def broker_gate(service="engine", **kwargs):
+        assert service == "api" and kwargs["fresh"] is False
+        assert kwargs["paused"] and kwargs["watermark"] == 55
+        calls.append("broker-flat")
+        return {"state": state}
+    def command(*args):
+        if args[:2] == ("docker", "info"):
+            return json.dumps({"MemoryLimit": True, "SwapLimit": True})
+        if args[:2] == ("docker", "inspect"):
+            return json.dumps([{"HostConfig": {"Memory": 0},
+                                "State": {"Running": args[2] != "engine"}}])
+        if "ps" in args:
+            if args[-1] == "engine":
+                assert "--all" in args
+            return args[-1]
+        assert "--force-recreate" in args
+        assert args[-3:] == ("api", "engine", "monitor")
+        assert calls == ["broker-flat"]
+        calls.append("activate")
+        return ""
+    monkeypatch.setattr(maintenance, "gate", broker_gate)
+    monkeypatch.setattr(maintenance, "run", command)
+    maintenance.finish(meta)
+    assert calls == ["broker-flat", "activate"]
+    assert json.loads(maintenance.STATE.read_text())["containers_recreated"] is True
