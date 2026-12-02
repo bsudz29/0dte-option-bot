@@ -111,8 +111,11 @@ No inbound internet port or Tailscale Funnel is required. Tailscale remains the
 private dashboard-access path.
 
 The reporter checks API liveness and the authenticated engine heartbeat every 30
-seconds. Three consecutive bad observations send `/fail`; a healthy observation
-sends a success ping. A stopped reporter sends nothing, so the hosted timeout still
+seconds. Three consecutive ordinary bad observations send `/fail`. An unresolved
+operation or broker-rejection pause reports on the next check; a triggered exit
+without an executable quote reports after two matching checks (normally 30–60 seconds).
+Operator pauses alone remain healthy. A healthy observation sends a success ping.
+A stopped reporter sends nothing, so the hosted timeout still
 alerts. Failure reports distinguish unreachable API, stale/unready engine and monitor
 authentication failure. Only fixed reason codes leave the Pi, with no account data,
 raw errors, broker credentials, dashboard password or trading commands.

@@ -202,7 +202,7 @@ function Strategy({data, save, busy, withdrawal}: {withdrawal: number; data: Sna
       setVersion(data.settings_revision);
       setDirty(false);
     }
-  }, [data.settings_revision, data.pending_settings, data.settings, draft, dirty]);
+  }, [data.settings_revision, data.pending_settings, data.settings, draft, dirty, withdrawal]);
   function field<K extends keyof Settings>(key: K, value: Settings[K]) {setDraft(v => ({...v, [key]: value})); setDirty(true);}
   function number(key: keyof Settings, label: string, min: number, max: number, step = 1, suffix = '', optional = false) {
     return <label className="field" key={key} htmlFor={key}>{label}<div className="input-unit"><input id={key} type="number" min={min} max={max} step={step} required={!optional}
@@ -323,8 +323,9 @@ function App() {
   sessionRef.current = csrf;
   const announce = useCallback((v: string) => setMessage(v), []);
   const [settingsWithdrawal, setSettingsWithdrawal] = useState(0);
-  const finishPending = useCallback((id: string, withdrawn = false) => {
-    if (withdrawn && pendingRequests.current.get(id)?.kind === 'settings') setSettingsWithdrawal(n => n + 1);
+  const finishPending = useCallback((id: string, result: Command) => {
+    if ((result.kind === 'withdrawn' || result.status === 'rejected')
+        && pendingRequests.current.get(id)?.kind === 'settings') setSettingsWithdrawal(n => n + 1);
     if (flattenRequest.current?.id === id) flattenRequest.current = null;
     pendingRequests.current.delete(id);
     setMissingIds(ids => ids.includes(id) ? ids.filter(value => value !== id) : ids);
@@ -386,7 +387,7 @@ function App() {
             if (result.id !== id || !['queued', 'applied', 'rejected'].includes(result.status)) throw new Error('Invalid acknowledgment');
             setMissingIds(ids => ids.includes(id) ? ids.filter(value => value !== id) : ids);
             if (result.status !== 'queued') {
-              finishPending(id, result.kind === 'withdrawn');
+              finishPending(id, result);
               announce(acknowledgmentMessage(result));
             } else if (result.status === 'queued') unresolved = true;
           } catch (error) {
@@ -426,7 +427,7 @@ function App() {
       if (sessionRef.current === original.session && pendingRequests.current.has(id)) {
         setMissingIds(ids => ids.filter(value => value !== id));
         if (result.status !== 'queued') {
-          finishPending(id, result.kind === 'withdrawn'); announce(acknowledgmentMessage(result));
+          finishPending(id, result); announce(acknowledgmentMessage(result));
         } else announce(action === 'withdraw'
           ? 'Request was already accepted and may still apply; waiting for engine acknowledgment.'
           : 'Original request resent — waiting for engine acknowledgment.');

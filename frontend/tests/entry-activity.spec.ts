@@ -68,3 +68,37 @@ test('entry activity explains gate outcomes, overlapping failures, and condition
     await expect(replay).toContainText('Quote request · Unavailable');
   } finally { await page.request.post('/__test/entry-activity', {data:{seed:false}}); }
 });
+
+test('operational descriptions retain nonempty status, ranking, quality and recovery context', async ({page}) => {
+  await page.addInitScript(() => {
+    const Base=window.EventSource;
+    window.EventSource=class extends Base {
+      constructor(url:string) {
+        super(url);
+        let handler:((event:MessageEvent)=>void)|null=null;
+        Object.defineProperty(this,'onmessage',{get:()=>handler,set:value=>{handler=value;}});
+        this.addEventListener('message',event=>{
+          const data=JSON.parse(event.data),created_at=new Date().toISOString();
+          data.operational_events=[
+            {id:1,kind:'order_terminal',created_at,payload:{symbol:'SPY fixture',reason:'',status:'canceled'}},
+            {id:2,kind:'setup_ranking',created_at,payload:{selected:'QQQ',reason:''}},
+            {id:3,kind:'exit_quote_fallback',created_at,payload:{symbol:'IWM fixture',quality:'real'}},
+            {id:4,kind:'unknown_order_recovered',created_at,payload:{reason:'',action:'absence verified',client_id:'recovery-fixture'}},
+            {id:5,kind:'external_close_imported',created_at,payload:{broker_id:'close-fixture'}},
+          ];
+          handler?.(new MessageEvent('message',{data:JSON.stringify(data)}));
+        });
+      }
+    };
+  });
+  await page.goto('/');
+  await page.getByLabel('Dashboard password').fill('browser-test-password');
+  await page.getByRole('button',{name:'Open trading desk'}).click();
+  await page.getByRole('button',{name:'Activity',exact:true}).click();
+  const panel=page.locator('section',{has:page.getByRole('heading',{name:'Operational diagnostics',exact:true})});
+  await expect(panel.getByText('SPY fixture · canceled',{exact:true})).toBeVisible();
+  await expect(panel.getByText('QQQ',{exact:true})).toBeVisible();
+  await expect(panel.getByText('IWM fixture · real',{exact:true})).toBeVisible();
+  await expect(panel.getByText('absence verified · recovery-fixture',{exact:true})).toBeVisible();
+  await expect(panel.getByText('close-fixture',{exact:true})).toBeVisible();
+});

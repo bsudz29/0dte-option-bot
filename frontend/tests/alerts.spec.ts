@@ -3,6 +3,7 @@ import { test, expect, Page } from './fixtures';
 type Probe = {
   starts: number[]; gains: number[]; contexts: number; resumedByGesture: boolean; messages: number;
   healthy: boolean; ids: string[]; disconnect: () => void; reconnect: () => void; unsafeStatus: () => void;
+  frame: (patch: Record<string, unknown>) => void;
 };
 type FixtureWindow = Window & {probe: Probe};
 
@@ -10,7 +11,7 @@ async function installProbe(page: Page) {
   await page.addInitScript(() => {
     const probe = (window as FixtureWindow).probe = {
       starts: [] as number[], gains: [] as number[], contexts: 0, resumedByGesture: false,
-      messages: 0, healthy: false, ids: [] as string[], disconnect() {}, reconnect() {}, unsafeStatus() {},
+      messages: 0, healthy: false, ids: [] as string[], disconnect() {}, reconnect() {}, unsafeStatus() {}, frame() {},
     };
     class AudioMock {
       state = 'suspended'; currentTime = 2; destination = {}; onstatechange = null;
@@ -41,6 +42,7 @@ async function installProbe(page: Page) {
         });
         probe.disconnect = () => { held = true; this.dispatchEvent(new Event('error')); };
         probe.reconnect = () => { held = false; if (last) emit(last); };
+        probe.frame = patch => {held = true; emit(JSON.stringify({...JSON.parse(last), ...patch}));};
         probe.unsafeStatus = () => {
           held = true;
           const payload = JSON.parse(last);
@@ -186,4 +188,38 @@ test('independent session pivots persist and research shows exact sampled inputs
     await strategy.click(); await pivots.uncheck(); await alignment.check(); await save.click();
     await expect(page.getByRole('status')).toContainText('Engine acknowledged');
   }
+});
+
+test('slightly future fills chime once after source time and never after a health gap', async ({page}) => {
+  await installProbe(page);
+  await signIn(page);
+  await page.getByRole('button', {name:'Activity', exact:true}).click();
+  await page.getByRole('button', {name:'Enable sound', exact:true}).click();
+  const base = Date.now()+100;
+  const emit = async (offset: number, events: {id:string;timestamp:string;kind:string;message:string}[], stale=false) => {
+    await page.evaluate(({offset,events,stale,base}) => {
+      const time = new Date(base+offset).toISOString();
+      (window as FixtureWindow).probe.frame({server_time:time,heartbeat:time,engine_stale:stale,notification_events:events});
+    }, {offset,events,stale,base});
+  };
+  const event = {id:'future-fill',timestamp:new Date(base+1000).toISOString(),kind:'entry_fill',message:'fixture'};
+  const tones = () => page.evaluate(() => (window as FixtureWindow).probe.starts);
+  await emit(0,[event]);
+  expect(await tones()).toEqual([]);
+  await emit(999,[event]);
+  expect(await tones()).toEqual([]);
+  await emit(1000,[event]);
+  await expect.poll(tones).toEqual([510,690]);
+  await emit(1001,[event]);
+  expect(await tones()).toEqual([510,690]);
+  const far = {...event,id:'far-future',timestamp:new Date(base+8000).toISOString()};
+  await emit(1002,[event,far]);
+  await emit(8000,[event,far]);
+  expect(await tones()).toEqual([510,690]);
+  const interrupted = {...event,id:'interrupted',timestamp:new Date(base+9000).toISOString()};
+  await emit(8001,[interrupted]);
+  await emit(8500,[interrupted],true);
+  await emit(9000,[interrupted]);
+  await emit(9001,[interrupted]);
+  expect(await tones()).toEqual([510,690]);
 });

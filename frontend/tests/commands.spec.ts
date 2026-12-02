@@ -377,3 +377,32 @@ test('withdrawing settings clears their submission marker and preserves later ed
     await expect.poll(async () => (await (await page.request.get('/api/status')).json()).settings.max_premium).toBe(initial.settings.max_premium);
   }
 });
+
+test('asynchronous settings rejection clears the submission marker and preserves later edits', async ({page}) => {
+  let id = '';
+  let release!: () => void;
+  const rejected = new Promise<void>(resolve => {release=resolve;});
+  await page.route('**/api/settings', async route => {
+    id = route.request().postDataJSON().id;
+    await route.fulfill({status:202,json:{id,kind:'settings',status:'queued'}});
+  });
+  await page.route('**/api/commands/*', async route => {
+    await rejected;
+    await route.fulfill({status:200,json:{id,kind:'settings',status:'rejected',result:'Test asynchronous rejection'}});
+  });
+  await signIn(page);
+  const saved = (await (await page.request.get('/api/status')).json()).settings.max_premium;
+  await page.getByRole('button', {name:'Strategy',exact:true}).click();
+  const premium = page.getByLabel('Maximum position premium');
+  await premium.fill(String(saved-5));
+  await page.getByRole('button', {name:'Save settings',exact:true}).click();
+  await expect.poll(()=>id.length).toBeGreaterThan(0);
+  await premium.fill(String(saved-4));
+  release();
+  await expect(page.getByRole('status')).toContainText('Rejected: Test asynchronous rejection');
+  await expect(premium).toHaveValue(String(saved-4));
+  await expect(page.getByText('You have unsaved edits.',{exact:true})).toBeVisible();
+  await premium.fill(String(saved));
+  await expect(page.getByText('You have unsaved edits.',{exact:true})).toHaveCount(0);
+  await expect(page.getByRole('button', {name:'Save settings',exact:true})).toBeDisabled();
+});
