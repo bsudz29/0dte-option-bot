@@ -96,9 +96,10 @@ class Store:
                 payload["position"]["settings"].setdefault("require_alignment", False)
         return EngineState.model_validate(payload)
 
-    def save(self, state: EngineState, indicator: dict, *, trade: dict | None = None):
+    def save(self, state: EngineState, indicator: dict | None = None, *, trade: dict | None = None):
         stamp = now_utc().isoformat()
-        payload, indicators = state.model_dump_json(), json_text(indicator)
+        payload = state.model_dump_json()
+        indicators = json_text(indicator) if indicator is not None else None
         with self.connection() as db:
             if state.order and state.order.side == "buy" and state.order.status == "intent":
                 db.execute("BEGIN IMMEDIATE")
@@ -109,8 +110,8 @@ class Store:
                     raise EntryCommandPending("Operator command takes precedence over new entry")
             db.execute(
                 "INSERT INTO state VALUES(1,?,?,?) ON CONFLICT(id) DO UPDATE SET "
-                "payload=excluded.payload,indicator=excluded.indicator,updated_at=excluded.updated_at",
-                (payload, indicators, stamp),
+                "payload=excluded.payload,indicator=coalesce(?,state.indicator),updated_at=excluded.updated_at",
+                (payload, indicators if indicators is not None else "{}", stamp, indicators),
             )
             if trade:
                 db.execute("INSERT OR IGNORE INTO trades VALUES(?,?,?)",
@@ -176,6 +177,10 @@ class Store:
             order = "id DESC" if table == "events" else "created_at DESC, rowid DESC"
             rows = db.execute(f"SELECT * FROM {table} ORDER BY {order} LIMIT ?",
                               (min(limit, 200),)).fetchall()
+        return self._decode_rows(rows)
+
+    @staticmethod
+    def _decode_rows(rows) -> list[dict]:
         result = []
         for row in rows:
             item = dict(row)
@@ -187,6 +192,20 @@ class Store:
                         pass
             result.append(item)
         return result
+
+    def dashboard_bundle(self) -> dict:
+        """One short WAL snapshot; decode and build responses after releasing it."""
+        with self.connection() as db:
+            db.execute("BEGIN")
+            row = db.execute("SELECT payload FROM state WHERE id=1").fetchone()
+            raw = {}
+            for table, limit in [("commands", 12), ("trades", 100), ("jobs", 10)]:
+                raw[table] = db.execute(f"SELECT * FROM {table} ORDER BY created_at DESC,rowid DESC LIMIT ?", (limit,)).fetchall()
+            for key, comparison in [("activity_events", "IN"), ("operational_events", "NOT IN")]:
+                raw[key] = db.execute(f"SELECT * FROM events WHERE kind {comparison} "
+                    "('entry_decision','contract_evaluation') ORDER BY id DESC LIMIT 100").fetchall()
+        return {"state": self._state(row["payload"]) if row else EngineState(),
+                **{key: self._decode_rows(rows) for key, rows in raw.items()}}
 
     def diagnostic_history(self, *, operational: bool, limit: int = 100) -> list[dict]:
         comparison = "NOT IN" if operational else "IN"

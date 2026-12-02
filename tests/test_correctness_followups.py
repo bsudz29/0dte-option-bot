@@ -207,5 +207,6 @@ def test_bot_start_restores_configured_monitor_after_stop(tmp_path, configured):
         subprocess.run(["bash", str(tmp_path/"scripts/bot"), action], env=environment,
                        check=True, capture_output=True, text=True)
     calls = [json.loads(line) for line in commands.read_text().splitlines()]
+    assert (tmp_path/"data/monitor").stat().st_mode & 0o777 == 0o700
     assert ["compose", "up", "-d", "--build", "api", "engine"] in calls
     assert (["compose", "--profile", "monitoring", "up", "-d", "--no-build", "monitor"] in calls) is configured

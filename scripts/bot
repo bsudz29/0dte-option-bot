@@ -1,6 +1,10 @@
 #!/usr/bin/env bash
 set -euo pipefail
 cd "$(dirname "$0")/.."
+prepare_monitor() {
+  mkdir -p data/monitor
+  chmod 700 data/monitor
+}
 case "${1:-help}" in
   init)
     umask 077
@@ -16,6 +20,7 @@ case "${1:-help}" in
     echo 'Initialized. Set DASHBOARD_PASSWORD and paper credentials in .env, then run scripts/bot start.'
     ;;
   start)
+    prepare_monitor
     docker compose up -d --build api engine
     if python3 -c 'import shlex,sys; values={};
 for line in open(".env"):
@@ -38,14 +43,23 @@ sys.exit(not all(values.get(key) for key in ("MONITOR_TOKEN","MONITOR_PING_URL")
   status) docker compose ps ;;
   logs) docker compose logs --tail=100 -f "${2:-engine}" ;;
   research) docker compose --profile research up -d worker ;;
-  monitor) docker compose --profile monitoring up -d --no-build monitor ;;
+  monitor) prepare_monitor; docker compose --profile monitoring up -d --no-build monitor ;;
   experiment) docker compose --profile experiment up -d shadow ;;
   backup)
-    task_stamp=$(date -u +%Y%m%dT%H%M%SZ)
+    umask 077
+    mkdir -p backups
+    task_stamp=$(date -u +%Y%m%dT%H%M%SZ)-$$
+    cleanup_backup() {
+      task_status=$?
+      trap - EXIT
+      docker compose exec -T api rm -f "/data/backup-$task_stamp.sqlite3" >/dev/null 2>&1 || true
+      if [ "$task_status" -ne 0 ]; then rm -f "backups/$task_stamp.sqlite3"; fi
+      exit "$task_status"
+    }
+    trap cleanup_backup EXIT
     docker compose exec -T api python -m zero_dte.cli backup "/data/backup-$task_stamp.sqlite3"
     docker compose cp "api:/data/backup-$task_stamp.sqlite3" "backups/$task_stamp.sqlite3"
     chmod 600 "backups/$task_stamp.sqlite3"
-    docker compose exec -T api rm "/data/backup-$task_stamp.sqlite3"
     ;;
   *) echo 'Usage: scripts/bot {init|start|stop|status|logs [service]|research|monitor|experiment|backup}' ;;
 esac

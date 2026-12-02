@@ -121,7 +121,7 @@ class ShadowEngine(Engine):
     score: Score
     peak_bid: float = 0
 
-    def persist(self, *, trade=None):
+    def persist(self, *, trade=None, include_indicators=True):
         if trade is not None:
             self.score.closed(trade, self.peak_bid)
             self.peak_bid = 0
