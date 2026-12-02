@@ -132,8 +132,8 @@ async def test_canceled_connection_start_does_not_wait_for_owner_cleanup(tmp_pat
     import asyncio
     provider=RobinhoodData(tmp_path)
     release=asyncio.Event()
-    async def connection():
-        await provider.finished.wait()
+    async def connection(generation):
+        await generation.finished.wait()
         await release.wait()
     monkeypatch.setattr(provider,'_connection',connection)
     try:

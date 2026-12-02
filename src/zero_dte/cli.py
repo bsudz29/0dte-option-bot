@@ -21,7 +21,7 @@ from urllib.parse import parse_qs, urlsplit
 
 from .alerts import WebhookAlerts
 from .api import can_backtest
-from .backtest import dataset_path, dataset_records, run_backtest, timestamp
+from .backtest import BacktestInterrupted, dataset_path, dataset_records, run_backtest, timestamp
 from .broker import AlpacaPaperBroker, UnconfiguredBroker
 from .engine import Engine, run_engine
 from .market import AlpacaData, RobinhoodData, provider_from_env
@@ -160,8 +160,10 @@ async def worker():
                 if not allowed:
                     raise ValueError(reason)
                 config = Settings.model_validate_json(row["settings"])
-                result = await run_backtest(dataset_path(directory(), row["dataset"]), config)
+                result = await run_backtest(dataset_path(directory(), row["dataset"]), config, stop=stop)
                 status = "completed"
+            except BacktestInterrupted:
+                result, status = {"error": "Worker interrupted; re-run the backtest"}, "failed"
             except Exception as error:
                 result, status = {"error": str(error) if isinstance(error, ValueError) else (
                     f"{type(error).__name__}: backtest failed; check dataset schema"
@@ -204,6 +206,7 @@ async def fetch_bars(args):
     if output.name != args.output or not output.name.endswith(".jsonl.gz"):
         raise ValueError("Output must be a .jsonl.gz filename")
     output.parent.mkdir(parents=True, exist_ok=True)
+    requested_start, last_written = start, None
     try:
         with atomic_dataset(output) as stream:
             stream.write(json.dumps({"kind": "manifest", "schema_version": 1, "underlying": args.symbol,
@@ -211,10 +214,15 @@ async def fetch_bars(args):
                                      "quote_quality": "none", "complete_quotes": False}) + "\n")
             while start < end:
                 chunk_end = min(start + timedelta(days=2), end)
-                for bar in await provider.bars(start, chunk_end, symbol=args.symbol):
-                    if start <= bar.timestamp and bar.available_at <= chunk_end:
+                if chunk_end < end:
+                    chunk_end = chunk_end.replace(second=0, microsecond=0)
+                bars = await provider.bars(start, chunk_end, symbol=args.symbol)
+                for bar in sorted(bars, key=lambda item: item.timestamp):
+                    if (requested_start <= bar.timestamp and bar.available_at <= end
+                        and (last_written is None or bar.timestamp > last_written)):
                         stream.write(json.dumps({"kind": "bar", "at": bar.available_at.isoformat(),
                                                  "bar": bar.model_dump(mode="json")}) + "\n")
+                        last_written = bar.timestamp
                 start = chunk_end
         print(f"Saved signal-analysis dataset: {output}")
     finally:

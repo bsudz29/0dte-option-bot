@@ -87,6 +87,28 @@ Record retirement separately; do not relabel incomplete or remaining scheduled s
 as valid. Disable capture and the old worker before engine deployment. No new study is
 registered automatically.
 
+## Runtime and replay hardening
+
+Unsent fresh entry intents restore their original attempt/retry snapshot when an
+operator command or shutdown prevents the POST. Restored/ambiguous intents never
+receive that refund. Ambiguous HTTP submissions pause immediately, and explicit
+unknown-order recovery schedules fresh reconciliation without resuming entries.
+Overlapping or invalidated preparation is diagnosed without overwriting newer state;
+the loop wakes on completed preparation while keeping normal control polling.
+
+Robinhood connections have generation-owned sessions, startup events and cleanup.
+Canceling a caller leaves bounded shared startup alive. Retiring owners cannot erase
+newer sessions, and their cleanup is bounded without moving AnyIO contexts between
+tasks. The OAuth renewal path and read-only tool allowlist are retained. Malformed
+individual books are skipped without discarding valid peers or rejecting zero asks
+needed for bid-only closing management.
+
+Session VWAP slope uses only current-session samples; rolling EMA/ATR and price
+history remain continuous. Both replay paths check the actual working order before
+fills and retain stale-interval coverage failures even when a later quote is fresh.
+Worker interruption yields no partial performance report. None of these repairs
+change saved risk settings or validate incomplete recorded data.
+
 ## Entry controls and replay follow-ups
 
 Live entry quote selection and the account read run in one bounded background task,

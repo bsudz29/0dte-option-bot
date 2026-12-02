@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 import os
 from typing import Literal, cast
 
@@ -153,7 +154,8 @@ class WebhookAlerts:
                         await response.aclose()
             except (httpx.TransportError, TimeoutError):
                 pass
-            if attempt == len(self.retry_delays) or retry_after > 5:
+            if (attempt == len(self.retry_delays) or not math.isfinite(retry_after)
+                or not 0 <= retry_after <= 5):
                 return False
             await asyncio.sleep(max(self.retry_delays[attempt], retry_after))
         return False

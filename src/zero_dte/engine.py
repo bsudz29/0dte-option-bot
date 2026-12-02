@@ -440,7 +440,8 @@ class Engine:
             self.retry_verified = (s.position.entry_time, s.position.exit_rejections)
             self.retry_verified_at = monotonic()
         if s.error and not s.error.startswith(("Primary exit quotes unavailable", "Exit quote feeds unavailable",
-                                              "Closing order rejected")):
+                                              "Closing order rejected")) and not s.error.endswith(
+                                                  ": awaiting fresh executable bid; position remains open"):
             s.error = None
         self.persist()
         return True
@@ -484,6 +485,7 @@ class Engine:
                                "action": "operator verified absence; entries remain paused"})
         s.order, s.order_contract = None, None
         s.reconciled = False
+        self.retry_needs_reconcile = True
         self.persist()
 
     def apply_order(self, order: Order):
@@ -593,8 +595,10 @@ class Engine:
             or (isinstance(self.store, Store) and self.store.has_pending_commands())
         ):
             # No POST has started for this durable intent: local cancellation is certain.
-            order.status = "canceled"
-            self.apply_order(order)
+            market = self.market(s.order_contract.underlying) if s.order_contract else s
+            market.skip_reason = (
+                "Shutdown in progress; entry deferred" if self.stop is not None and self.stop.is_set()
+                else "Operator command pending; entry deferred")
             return False
         try:
             result = await self.broker.submit(order)
@@ -612,7 +616,13 @@ class Engine:
             order.broker_error = f"Broker HTTP {error.response.status_code} on order submission"
             s.reconciled = False
             self.persist()
-            found = await self.broker.lookup(order.client_id)
+            if not order.definitive_refusal:
+                self.mark_order_unknown()
+            try:
+                found = await self.broker.lookup(order.client_id)
+            except Exception:
+                self.mark_order_unknown()
+                raise
             if found:
                 found.reason, found.signal_id = order.reason, order.signal_id
                 found.entry_spot = order.entry_spot
@@ -672,7 +682,19 @@ class Engine:
             self.persist()
             return False
         self.store.record("order", s.order.model_dump(mode="json"))
-        return await self.submit_intent()
+        submitted = await self.submit_intent()
+        if not submitted:
+            # This invocation owns a fresh intent and knows no broker POST started.
+            order = s.order
+            if order is not None:
+                order.status = "canceled"
+                self.record_diagnostic("order_terminal", order.model_dump(mode="json"))
+            s.order, s.order_contract = None, None
+            if signal is not None:
+                signal.attempts -= 1
+                signal.retry_pending = original_retry
+            self.persist()
+        return submitted
 
     async def poll_order(self, at: datetime):
         if self.state.order:
@@ -895,6 +917,16 @@ class Engine:
         market.skip_reason = "Ranking deadline missed; waiting for next qualifying candle"
         self.entry_decision(setup, at, "ranking", "blocked", market.skip_reason)
 
+    def defer_busy_setup(self, setup: EntrySetup, at: datetime):
+        if not self.setup_current(setup):
+            return
+        market = self.market(setup.bar.symbol)
+        signal = market.entry_signal
+        if signal is not None and (signal.attempts == 0 or signal.retry_pending):
+            signal.retry_pending = True
+        market.skip_reason = "Previous entry check still in progress; waiting for next qualifying candle"
+        self.entry_decision(setup, at, "entry_gate", "blocked", market.skip_reason)
+
     async def prepare_candidate(self, setup: EntrySetup, at: datetime,
                                 contracts: list[Contract], quotes: dict[str, Quote],
                                 *, quote_loader=None) -> EntryCandidate | None:
@@ -921,6 +953,9 @@ class Engine:
                                     "Provider quote request failed")
                 raise
             at = now_utc()
+            if not self.setup_current(setup):
+                self.entry_decision(setup, at, "entry_gate", "blocked", "Signal changed during quote request")
+                return None
             if (at - bar.available_at).total_seconds() > 30:
                 market.skip_reason = "Delayed candle; recording only"
                 self.entry_decision(setup, at, "entry_gate", "blocked", market.skip_reason)
@@ -998,7 +1033,8 @@ class Engine:
         decision_at = now_utc() if quote_loader is not None else at
         for setup, result in zip(setups, prepared, strict=True):
             if isinstance(result, BaseException):
-                self.market(setup.bar.symbol).skip_reason = "Option quotes unavailable for ranking"
+                if self.setup_current(setup):
+                    self.market(setup.bar.symbol).skip_reason = "Option quotes unavailable for ranking"
                 log.error("%s candidate unavailable (%s)", setup.bar.symbol, type(result).__name__)
             elif result is not None:
                 if (self.setup_current(setup) and result.quote.fresh(
@@ -1006,7 +1042,8 @@ class Engine:
                 ) and 0 <= (decision_at - setup.bar.available_at).total_seconds() <= 30):
                     candidates.append(result)
                 else:
-                    self.market(setup.bar.symbol).skip_reason = "Candidate expired before ranking"
+                    if self.setup_current(setup):
+                        self.market(setup.bar.symbol).skip_reason = "Candidate expired before ranking"
                     self.entry_decision(setup, decision_at, "entry_gate", "blocked",
                                         "Candidate expired before ranking", result.contract.symbol)
         if not candidates:
@@ -1036,8 +1073,15 @@ class Engine:
             winner = await self.select_candidate(setups, at, contracts, {}, quote_loader=quote_loader)
             if winner is None:
                 return None
-            async with asyncio.timeout(6):
-                account = await self.broker.account()
+            try:
+                async with asyncio.timeout(6):
+                    account = await self.broker.account()
+            except Exception:
+                reason = "Broker account request failed"
+                if self.setup_current(winner.setup):
+                    self.market(winner.setup.bar.symbol).skip_reason = reason
+                self.entry_decision(winner.setup, now_utc(), "broker_gate", "unavailable", reason, winner.contract.symbol)
+                raise
             return winner, account
 
     async def submit_candidate(self, candidate: EntryCandidate, at: datetime, *, live: bool,
@@ -1109,6 +1153,8 @@ class Engine:
                              signal_id=setup.signal_id, entry_spot=bar.close,
                              entry_research=candidate.research, execution_quote=quote)
             if placed is False:
+                self.entry_decision(setup, now_utc() if live else at, "entry_gate", "blocked",
+                                    market.skip_reason, contract.symbol)
                 return
         except Exception:
             self.entry_decision(setup, now_utc() if live else at, "submission", "unavailable",
@@ -1408,8 +1454,9 @@ async def _run_engine(store: Store, broker: Broker, provider, stop: asyncio.Even
                     current_key = (s.position.contract.symbol, s.position.entry_time) if s.position else None
                     if current_key == key:
                         quote_key, quote_cache = key, found
-                        if s.error == original_error or (s.error and s.error.startswith(
-                                ("Primary exit quotes unavailable", "Exit quote feeds unavailable"))):
+                        if (not (s.position and s.position.closing_reason) and
+                            (s.error == original_error or (s.error and s.error.startswith(
+                                ("Primary exit quotes unavailable", "Exit quote feeds unavailable"))))):
                             s.error = quote_error
                         for kind, detail in diagnostics:
                             engine.record_diagnostic(kind, detail)
@@ -1572,6 +1619,8 @@ async def _run_engine(store: Store, broker: Broker, provider, stop: asyncio.Even
                     if prepared_entry is not None and not stop.is_set():
                         candidate, account = prepared_entry
                         await engine.submit_candidate(candidate, now_utc(), live=True, account=account)
+                except asyncio.CancelledError:
+                    engine.record_diagnostic("entry_preparation_failure", {"category": "canceled"})
                 except Exception as error:
                     engine.record_diagnostic("entry_preparation_failure", {"category": failure_category(error)})
                     log.error("Entry preparation/submission failed (%s)", type(error).__name__)
@@ -1585,8 +1634,14 @@ async def _run_engine(store: Store, broker: Broker, provider, stop: asyncio.Even
                 if setups and not stop.is_set() and entry_task is None:
                     entry_task = launch(engine.prepare_live_entry(setups, now_utc(),
                         {symbol: list(poll.contracts) for symbol, poll in polls.items()}, read_quotes))
+                elif setups and not stop.is_set():
+                    for setup in setups:
+                        engine.defer_busy_setup(setup, now_utc())
             if not s.connected:
-                s.error = "Market data unavailable for all enabled markets; entries blocked"
+                if not s.position or not s.error:
+                    s.error = "Market data unavailable for all enabled markets; entries blocked"
+            elif s.error and s.error.startswith("Market data unavailable for all enabled markets"):
+                s.error = None
             elif s.error and s.reconciled and not s.position:
                 s.error = None
         except Exception as error:
@@ -1614,7 +1669,15 @@ async def _run_engine(store: Store, broker: Broker, provider, stop: asyncio.Even
         delay = coordinator.sleep_seconds(monotonic())
         if s.order and s.order.side == "sell":
             delay = min(delay, .5)
-        await asyncio.sleep(delay)
+        if entry_task is not None:
+            sleeper = launch(asyncio.sleep(delay))
+            try:
+                await asyncio.wait({entry_task, sleeper}, return_when=asyncio.FIRST_COMPLETED)
+            finally:
+                sleeper.cancel()
+                await asyncio.gather(sleeper, return_exceptions=True)
+        else:
+            await asyncio.sleep(delay)
     tasks = [task for poll in polls.values()
              for task in (poll.bars_task, poll.contracts_task, poll.live_task) if task]
     tasks.extend(task for task in (reconcile_task, poll_task, cancel_task, mapping_task, backup_task,
