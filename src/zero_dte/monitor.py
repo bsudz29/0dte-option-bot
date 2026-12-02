@@ -15,6 +15,9 @@ from pathlib import Path
 
 import httpx
 
+CRITICAL_CONDITIONS = frozenset({"operation_unresolved", "critical_pause", "action_data_unavailable"})
+IMMEDIATE_CONDITIONS = frozenset({"operation_unresolved", "critical_pause"})
+
 
 @dataclass(frozen=True)
 class Config:
@@ -79,6 +82,11 @@ def check(client: httpx.Client, config: Config) -> str:
         age = (datetime.now(UTC) - stamp).total_seconds()
         if heartbeat["engine_stale"] is not False or not 0 <= age <= 30:
             return "engine_stale"
+        critical = heartbeat.get("critical_condition")
+        if critical is not None:
+            if critical not in CRITICAL_CONDITIONS:
+                return "heartbeat_invalid"
+            return critical
         if heartbeat["connected"] is not True or heartbeat["reconciled"] is not True:
             return "engine_not_ready"
         if heartbeat["error"] is not None:
@@ -99,11 +107,30 @@ def load_failures(path: Path) -> int:
     return 0
 
 
+def critical_streak(path: Path, reason: str) -> int:
+    if reason not in CRITICAL_CONDITIONS:
+        return 0
+    try:
+        previous = json.loads(path.read_text())
+        age = (datetime.now(UTC)-datetime.fromisoformat(previous["checked_at"])).total_seconds()
+        count = previous["critical_observations"]
+        if (previous["critical_condition"] == reason and type(count) is int
+            and 1 <= count <= 2 and 0 <= age <= 60):
+            return min(2, count+1)
+    except (OSError, KeyError, TypeError, ValueError):
+        pass
+    return 1
+
+
 def cycle(client: httpx.Client, config: Config, failures: int) -> dict:
     reason = check(client, config)
     failures = 0 if reason == "healthy" else min(failures + 1, 3)
+    observations = critical_streak(config.state_path, reason)
+    report_failure = (reason in IMMEDIATE_CONDITIONS
+        or (reason == "action_data_unavailable" and observations >= 2)
+        or (reason not in CRITICAL_CONDITIONS and failures >= 3))
     delivery = "pending"
-    if reason == "healthy" or failures >= 3:
+    if reason == "healthy" or report_failure:
         suffix = "" if reason == "healthy" else "/fail"
         try:
             # Fixed, non-sensitive codes only. The hosted provider deduplicates down/up alerts.
@@ -113,7 +140,9 @@ def cycle(client: httpx.Client, config: Config, failures: int) -> dict:
         except httpx.HTTPError:
             delivery = "failed"
     result = {"checked_at": datetime.now(UTC).isoformat(), "reason": reason,
-              "consecutive_failures": failures, "watchdog_delivery": delivery}
+              "consecutive_failures": failures, "watchdog_delivery": delivery,
+              "critical_condition": reason if reason in CRITICAL_CONDITIONS else None,
+              "critical_observations": observations}
     config.state_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     temporary = config.state_path.with_suffix(".tmp")
     temporary.write_text(json.dumps(result) + "\n")

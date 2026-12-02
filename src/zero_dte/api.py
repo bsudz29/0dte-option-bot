@@ -21,7 +21,7 @@ from pydantic import Field
 
 from .backtest import dataset_path
 from .http_limits import MAX_REQUEST_BODY_BYTES, SECURITY_HEADERS, RequestBodyLimitMiddleware
-from .models import MarketState, Model, Settings, now_utc
+from .models import EngineState, MarketState, Model, Settings, now_utc
 from .rules import ET, entry_alignment, session_close
 from .shadow_runtime import read_status as shadow_status
 from .storage import InvalidJournalCursor, Store
@@ -48,13 +48,14 @@ class BacktestRequest(Model):
     settings: Settings
 
 
-def can_backtest(store: Store, low_memory: bool) -> tuple[bool, str]:
+def can_backtest(store: Store, low_memory: bool, *, state: EngineState | None = None,
+                 at: datetime | None = None) -> tuple[bool, str]:
     if not low_memory:
         return True, "Separate backtest worker"
-    state = store.load_state()
+    state = state if state is not None else store.load_state()
     if not state.paused or state.position or state.order:
         return False, "On the Pi, pause trading and confirm flat before backtesting"
-    local = now_utc().astimezone(ET)
+    local = (at if at is not None else now_utc()).astimezone(ET)
     close = session_close(local.date())
     if close and local.replace(hour=9, minute=30, second=0, microsecond=0) <= local < close:
         return False, "On the 1 GB Pi, backtests run outside regular market hours"
@@ -199,24 +200,26 @@ def create_app(directory: str | Path | None = None, *, password: str | None = No
         return {"ok": True}
 
     def snapshot():
-        state = store.load_state()
+        bundle = store.dashboard_bundle()
+        state = bundle["state"]
+        now = now_utc()
         try:
             study = shadow_status(store.directory)
         except Exception:
             # Optional experiment corruption must not hide the trading desk or controls.
             study = {"enabled": True, "status": "error", "stale": True}
-        stale = state.heartbeat is None or (now_utc() - state.heartbeat).total_seconds() > 10
-        allowed, reason = can_backtest(store, low_memory)
-        quote_age = (now_utc() - state.position.last_quote_at).total_seconds() if (
+        stale = state.heartbeat is None or (now - state.heartbeat).total_seconds() > 10
+        allowed, reason = can_backtest(store, low_memory, state=state, at=now)
+        quote_age = (now - state.position.last_quote_at).total_seconds() if (
             state.position and state.position.last_quote_at
         ) else None
         def market_snapshot(symbol, market):
-            bar_age = max(0, (now_utc() - market.last_bar.available_at).total_seconds()) if market.last_bar else None
-            live_age = (now_utc()-market.live_quote.timestamp).total_seconds() if market.live_quote else None
+            bar_age = max(0, (now - market.last_bar.available_at).total_seconds()) if market.last_bar else None
+            live_age = (now-market.live_quote.timestamp).total_seconds() if market.live_quote else None
             live_fresh = live_age is not None and 0 <= live_age <= 15
             forming = market.forming_candle
             if (not live_fresh or forming is None
-                or forming.timestamp != now_utc().replace(second=0, microsecond=0)
+                or forming.timestamp != now.replace(second=0, microsecond=0)
                 or (market.last_bar and forming.timestamp <= market.last_bar.timestamp)):
                 forming = None
             return {
@@ -242,14 +245,14 @@ def create_app(directory: str | Path | None = None, *, password: str | None = No
                 "shadow_experiment": study,
                 "equity": state.equity, "day_pnl": state.day_pnl,
                 "unrealized": state.unrealized, "engine_stale": stale,
-                "server_time": now_utc().isoformat(), "backtest_allowed": allowed,
+                "server_time": now.isoformat(), "backtest_allowed": allowed,
                 "backtest_reason": reason, "position_quote_age_seconds": quote_age,
                 "position_quote_stale": bool(state.position and (quote_age is None or quote_age >
                     state.position.settings.quote_max_age_seconds)),
-                "commands": store.recent("commands", 12),
-                "activity_events": store.diagnostic_history(operational=False),
-                "operational_events": store.diagnostic_history(operational=True),
-                "trades": store.recent("trades", 100), "jobs": store.recent("jobs", 10)}
+                "commands": bundle["commands"],
+                "activity_events": bundle["activity_events"],
+                "operational_events": bundle["operational_events"],
+                "trades": bundle["trades"], "jobs": bundle["jobs"]}
 
     @app.get("/api/status", dependencies=[Depends(authenticate)])
     def status():
@@ -272,16 +275,30 @@ def create_app(directory: str | Path | None = None, *, password: str | None = No
                 json_extract(payload,'$.pause_reason') AS pause_reason,
                 json_extract(payload,'$.connected') AS connected,
                 json_extract(payload,'$.reconciled') AS reconciled,
-                json_extract(payload,'$.error') AS error
+                json_extract(payload,'$.error') AS error,
+                json_extract(payload,'$.order.status') AS order_status,
+                json_extract(payload,'$.position.closing_reason') AS closing_reason
                 FROM state WHERE id=1""").fetchone()
         value = dict(row) if row else {"heartbeat": None, "paused": True,
             "pause_reason": "Waiting for the engine", "connected": False, "reconciled": False, "error": None}
+        order_status = value.pop("order_status", None)
+        closing_reason = value.pop("closing_reason", None)
+        critical = None
+        if order_status == "unknown":
+            critical = "operation_unresolved"
+        elif closing_reason and value["error"] and value["error"].endswith(
+            ": awaiting fresh executable bid; position remains open"):
+            critical = "action_data_unavailable"
+        elif value["paused"] and value["pause_reason"] in {
+            "Order rejected by broker; operator review required", "Closing order rejected; entries paused"
+        }:
+            critical = "critical_pause"
         for key in ("paused", "connected", "reconciled"):
             value[key] = bool(value[key])
         at = now_utc()
         stamp = datetime.fromisoformat(value["heartbeat"]) if value["heartbeat"] else None
         stale = stamp is None or stamp.utcoffset() is None or not 0 <= (at - stamp).total_seconds() <= 10
-        return {**value, "engine_stale": stale, "server_time": at.isoformat()}
+        return {**value, "engine_stale": stale, "server_time": at.isoformat(), "critical_condition": critical}
 
     @app.get("/api/events")
     async def events(request: Request, compact: bool = False, journal_delta: bool = False, auth=Depends(authenticate)):

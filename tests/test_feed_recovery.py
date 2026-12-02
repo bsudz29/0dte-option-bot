@@ -278,9 +278,9 @@ async def test_control_then_tick_uses_actual_observation_clock(tmp_path, protoco
     atomic_json(tmp_path / "shadow/protocol.json", protocol.model_dump(mode="json"))
     original = Engine.persist
 
-    def persist(engine):
+    def persist(engine, **kwargs):
         nonlocal clock
-        original(engine)
+        original(engine, **kwargs)
         clock += timedelta(milliseconds=50)
 
     monkeypatch.setattr(Engine, "persist", persist)

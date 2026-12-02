@@ -109,6 +109,24 @@ fills and retain stale-interval coverage failures even when a later quote is fre
 Worker interruption yields no partial performance report. None of these repairs
 change saved risk settings or validate incomplete recorded data.
 
+## Incremental persistence and health reporting
+
+State-only saves retain the last indicator checkpoint. Dirty accepted bars, indicator
+replacement and settings changes force a complete checkpoint; the dirty flag clears
+only after a successful atomic save. Live-loop management defers its periodic heartbeat
+write to the loop's final save, while intents, fills and other transitions remain
+immediately durable. Dashboard histories and state share one short WAL read transaction
+and one snapshot clock. The SQLite schema and authoritative exchange calendar remain.
+
+The heartbeat adds a nullable generic `critical_condition`: `operation_unresolved`,
+`critical_pause`, or `action_data_unavailable`. The read-only monitor reports the first
+two on the next 30-second check, and reports unavailable exit pricing after two matching
+checks. Other failures retain the three-observation threshold. Operator pauses alone
+remain healthy. Critical streaks survive monitor restart only while recent and matching;
+healthy observations send recovery through the existing hosted watchdog, which deduplicates
+down/up notifications. Only fixed health codes leave the Pi; no symbols, order identities,
+prices, balances, raw errors or credentials enter external messages.
+
 ## Entry controls and replay follow-ups
 
 Live entry quote selection and the account read run in one bounded background task,

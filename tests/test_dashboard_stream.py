@@ -73,6 +73,7 @@ def test_authenticated_heartbeat_reads_current_state_without_loading_dashboard(
         "connected",
         "reconciled",
         "error",
+        "critical_condition",
         "engine_stale",
     }
     for stamp in [None, at - timedelta(seconds=11), at + timedelta(seconds=1)]:

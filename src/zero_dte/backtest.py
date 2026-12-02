@@ -26,7 +26,7 @@ class ReplayStore:
     def load(self):
         return EngineState(), {}
 
-    def save(self, state, indicator, *, trade=None):
+    def save(self, state, indicator=None, *, trade=None):
         if trade:
             self.trades.append(trade)
             self.trade_count += 1

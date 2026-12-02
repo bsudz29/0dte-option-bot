@@ -232,7 +232,9 @@ no volume is inferred. Official completed candles replace it and exclusively dri
 and entry signals. Stale trade samples (>15s) disappear. Last completed-bar time stays
 visible separately from the latest trade price.
 
-Robinhood data calls time out after 20s and the next read opens a fresh OAuth session.
+Robinhood RPC calls time out after 8s. Failed transports are retired before reconnecting;
+canceling a caller does not cancel shared connection startup. Runtime handshakes have
+a separate 18-second deadline.
 The engine also cancels historical requests lasting over 45s, marks the feed disconnected,
 and retries. Inspect the last bar time as well as heartbeat: a healthy heartbeat alone
 does not establish a fresh market feed. A saved access token rejected with HTTP 401

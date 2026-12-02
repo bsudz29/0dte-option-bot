@@ -98,7 +98,7 @@ contains only observed trades (no estimated volume or full-tape OHLC), and is re
 by the provider's official completed bar. Samples older than 15 seconds are hidden.
 These samples never update indicators, generate signals, or submit orders. Closed bars
 are fetched every ten seconds, so signals follow the provider's completed-bar availability.
-Robinhood RPC requests have a 20-second timeout and reconnect after failures; a separate
+Robinhood RPC requests have an 8-second timeout and reconnect after failures; a separate
 45-second historical-request watchdog prevents an overnight stall from persisting.
 Independent TradingView export comparisons remain necessary to certify numerical parity.
 See [indicator attribution](THIRD_PARTY_NOTICES.md).

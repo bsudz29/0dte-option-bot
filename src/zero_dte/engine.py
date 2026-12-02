@@ -153,6 +153,7 @@ class Engine:
     def __init__(self, store: Store, broker: Broker, *, allow_indicative: bool = False,
                  alerts: WebhookAlerts | None = None, diagnostic_events: DiagnosticEvents | None = None,
                  stop: asyncio.Event | None = None):
+        self._indicators_dirty = True
         self.store, self.broker = store, broker
         self.alerts = alerts
         self.diagnostic_events = diagnostic_events
@@ -189,7 +190,7 @@ class Engine:
             self.state.config_version += 1
             self.state.settings_revision += 1
             self.state.previous_qualifying = False
-            self.persist()
+            self.persist(include_indicators=False)
             self.record_diagnostic("entry_policy_updated", {
                 "config_version": self.state.config_version,
                 "require_alignment": self.state.settings.require_alignment,
@@ -203,10 +204,12 @@ class Engine:
     @indicator.setter
     def indicator(self, indicator: BiasIndicator):
         self.indicators[self.state.settings.symbol] = indicator
+        self._indicators_dirty = True
 
     def indicator_for(self, symbol: Symbol) -> BiasIndicator:
         if symbol not in self.indicators:
             self.indicators[symbol] = BiasIndicator(self.state.settings)
+            self._indicators_dirty = True
         return self.indicators[symbol]
 
     def market(self, symbol: Symbol) -> MarketState:
@@ -216,7 +219,7 @@ class Engine:
             self.state.markets[symbol] = MarketState()
         return self.state.markets[symbol]
 
-    def persist(self, *, trade=None):
+    def persist(self, *, trade=None, include_indicators=True):
         self.refresh_alert_status()
         if self.diagnostic_events is not None:
             try:
@@ -227,10 +230,14 @@ class Engine:
             if self._pending_trade is not None and self._pending_trade["id"] != trade["id"]:
                 raise RuntimeError("A prior fill must be saved before another trade")
             self._pending_trade = trade
-        raw = self.indicator.dump()
-        raw["markets"] = {symbol: indicator.dump() for symbol, indicator in self.indicators.items()
-                          if symbol != self.state.settings.symbol}
+        raw = None
+        if include_indicators or self._indicators_dirty:
+            raw = self.indicator.dump()
+            raw["markets"] = {symbol: indicator.dump() for symbol, indicator in self.indicators.items()
+                              if symbol != self.state.settings.symbol}
         self.store.save(self.state, raw, trade=self._pending_trade)
+        if raw is not None:
+            self._indicators_dirty = False
         self._pending_trade = None
 
     def refresh_alert_status(self):
@@ -398,7 +405,7 @@ class Engine:
             self.confirmed_broker_flat = (positions.get(symbol, 0) == 0
                                          and not any(o.symbol == symbol for o in open_orders))
             s.position.broker_flat_confirmed = self.confirmed_broker_flat
-            self.persist()
+            self.persist(include_indicators=False)
         if s.order and lookup_order:
             if observed:
                 if observed.symbol != s.order.symbol or observed.side != s.order.side:
@@ -443,7 +450,7 @@ class Engine:
                                               "Closing order rejected")) and not s.error.endswith(
                                                   ": awaiting fresh executable bid; position remains open"):
             s.error = None
-        self.persist()
+        self.persist(include_indicators=False)
         return True
 
     async def reconcile(self):
@@ -464,13 +471,13 @@ class Engine:
                           else "Unresolved closing intent; broker reconciliation required")
         if s.order.side == "sell" and s.position:
             s.position.closing_reason = s.position.closing_reason or s.order.reason or "Closing intent unresolved"
-        self.persist()
+        self.persist(include_indicators=False)
 
     async def recover_unknown(self, client_id: str):
         s = self.state
         s.paused = True
         s.pause_reason = "Order recovery; review before resuming"
-        self.persist()
+        self.persist(include_indicators=False)
         if not s.order or s.order.client_id != client_id or s.order.status != "unknown":
             raise ValueError("Recovery requires the current unknown client ID")
         async with asyncio.timeout(6):
@@ -486,7 +493,7 @@ class Engine:
         s.order, s.order_contract = None, None
         s.reconciled = False
         self.retry_needs_reconcile = True
-        self.persist()
+        self.persist(include_indicators=False)
 
     def apply_order(self, order: Order):
         s = self.state
@@ -517,7 +524,7 @@ class Engine:
                 message = f"PAPER entry filled: {order.symbol}, 1 contract at ${order.filled_price:.2f}."
                 if new_fill:
                     self.record_notification(f"{order.client_id}:entry_fill", "entry_fill", order.updated_at, message)
-                self.persist()
+                self.persist(include_indicators=False)
                 if new_fill:
                     self.notify(message)
             elif s.position:
@@ -543,7 +550,7 @@ class Engine:
                 message = (f"PAPER exit filled: {order.symbol} at ${order.filled_price:.2f}; "
                            f"net P&L ${pnl:+.2f}. {order.reason}.")
                 self.record_notification(f"{order.client_id}:exit_fill", "exit_fill", order.updated_at, message)
-                self.persist(trade=trade)
+                self.persist(trade=trade, include_indicators=False)
                 self.notify(message)
             return
         if order.terminal:
@@ -581,7 +588,7 @@ class Engine:
                 if p.exit_rejections == 1:
                     notify_rejection = True
             s.order, s.order_contract = None, None
-            self.persist()
+            self.persist(include_indicators=False)
             if notify_rejection:
                 self.notify("PAPER closing order rejected; entries paused, bounded retries active.")
 
@@ -615,7 +622,7 @@ class Engine:
             order.definitive_refusal = definitive_refusal(error)
             order.broker_error = f"Broker HTTP {error.response.status_code} on order submission"
             s.reconciled = False
-            self.persist()
+            self.persist(include_indicators=False)
             if not order.definitive_refusal:
                 self.mark_order_unknown()
             try:
@@ -643,7 +650,7 @@ class Engine:
                 self.mark_order_unknown()
             raise
         finally:
-            self.persist()
+            self.persist(include_indicators=False)
         return True
 
     async def place(self, contract: Contract, side: Literal["buy", "sell"], price: float, at: datetime, reason: str,
@@ -672,14 +679,14 @@ class Engine:
         )
         s.order_contract = contract
         try:
-            self.persist()  # Durable before the external write; commands win the DB claim.
+            self.persist(include_indicators=False)  # Durable before the external write; commands win the DB claim.
         except EntryCommandPending:
             s.order, s.order_contract = None, None
             if signal is not None:
                 signal.attempts -= 1
                 signal.retry_pending = original_retry
             self.market(contract.underlying).skip_reason = "Operator command pending; entry deferred"
-            self.persist()
+            self.persist(include_indicators=False)
             return False
         self.store.record("order", s.order.model_dump(mode="json"))
         submitted = await self.submit_intent()
@@ -693,7 +700,7 @@ class Engine:
             if signal is not None:
                 signal.attempts -= 1
                 signal.retry_pending = original_retry
-            self.persist()
+            self.persist(include_indicators=False)
         return submitted
 
     async def poll_order(self, at: datetime):
@@ -713,7 +720,7 @@ class Engine:
                 return
             self.mark_order_unknown()
             s.error = "Broker order not yet found; outcome unresolved"
-            self.persist()
+            self.persist(include_indicators=False)
             return
         if order.symbol != s.order.symbol or order.side != s.order.side:
             raise RuntimeError("Broker order identity mismatch")
@@ -743,6 +750,7 @@ class Engine:
         s = self.state
         if s.position or s.order or not s.pending_settings:
             return
+        self._indicators_dirty = True
         old, new = s.settings, s.pending_settings
         if old.symbol != new.symbol:
             previous = MarketState.model_validate({
@@ -812,7 +820,7 @@ class Engine:
                 ) else "Applied by engine"
                 s.applied_commands[command["id"]] = result
                 s.applied_commands = dict(list(s.applied_commands.items())[-50:])
-                self.persist()
+                self.persist(include_indicators=False)
                 self.store.acknowledge(command["id"], result)
             except (ValueError, KeyError, RuntimeError, httpx.HTTPError, TimeoutError) as error:
                 self.store.acknowledge(command["id"], str(error), rejected=True)
@@ -835,6 +843,7 @@ class Engine:
             return
         previous = market.last_bar
         market.bias = self.indicator_for(bar.symbol).update(bar)
+        self._indicators_dirty = True
         market.last_bar = bar
         if market.forming_candle and market.forming_candle.timestamp <= bar.timestamp:
             market.forming_candle = None
@@ -1165,9 +1174,9 @@ class Engine:
 
     def _persist_heartbeat(self, at: datetime):
         self.state.heartbeat = at
-        self.persist()
+        self.persist(include_indicators=False)
 
-    async def manage(self, quotes: dict[str, Quote], at: datetime, *, poll=True):
+    async def manage(self, quotes: dict[str, Quote], at: datetime, *, poll=True, persist_heartbeat=True):
         s = self.state
         self.roll_session(at)
         if poll:
@@ -1190,7 +1199,7 @@ class Engine:
             if new_halt:
                 message = f"PAPER daily loss halt: day P&L ${s.day_pnl:+.2f}; entries paused."
                 self.record_notification(f"{s.halted_date}:daily_halt", "daily_halt", at, message)
-                self.persist()
+                self.persist(include_indicators=False)
                 self.notify(message)
         if p:
             reason = exit_reason(p, quote, at, self.market(p.contract.underlying).bias, flatten=s.flatten_requested,
@@ -1200,12 +1209,13 @@ class Engine:
                 if (p.closing_reason is None
                     or priority.get(reason, 99) < priority.get(p.closing_reason, 99)):
                     p.closing_reason = reason
+                    self.persist(include_indicators=False)
                 reason = p.closing_reason
-                self.persist()
             if reason and not s.order and not self.confirmed_broker_flat:
                 if p.next_exit_retry_at is not None:
                     if at < p.next_exit_retry_at:
-                        self._persist_heartbeat(at)
+                        if persist_heartbeat:
+                            self._persist_heartbeat(at)
                         return
                     if poll:
                         self.retry_verified = None
@@ -1221,7 +1231,8 @@ class Engine:
                     if self.retry_verified != (p.entry_time, p.exit_rejections):
                         s.reconciled = False
                         s.error = "Closing retry awaiting matching broker exposure and no open orders"
-                        self._persist_heartbeat(at)
+                        if persist_heartbeat:
+                            self._persist_heartbeat(at)
                         return
                 if quote is None or not quote.valid_for_exit or not quote.fresh(
                     at, p.settings.quote_max_age_seconds
@@ -1235,7 +1246,8 @@ class Engine:
                 s.flatten_requested = False
                 s.pause_reason = "Confirmed flat; trading remains paused"
             self.activate_pending()
-        self._persist_heartbeat(at)
+        if persist_heartbeat:
+            self._persist_heartbeat(at)
 
 
 @dataclass
@@ -1482,7 +1494,7 @@ async def _run_engine(store: Store, broker: Broker, provider, stop: asyncio.Even
                                 proxy.state.error, prior_error, diagnostics)
                     quote_task = launch(collect_exit_quotes())
             try:
-                await engine.manage(quotes, now_utc(), poll=False)
+                await engine.manage(quotes, now_utc(), poll=False, persist_heartbeat=False)
             except Exception as error:
                 s.reconciled = False
                 s.error = f"{type(error).__name__}: order management requires reconciliation"
@@ -1581,7 +1593,7 @@ async def _run_engine(store: Store, broker: Broker, provider, stop: asyncio.Even
                                             (now_utc() - bar.available_at).total_seconds())
                                         coordinator.offer(bar, setup, s.settings_revision,
                                             arrival if arrival is not None else monotonic(), expires_at=expires)
-                                await engine.manage(quotes, now_utc(), poll=False)
+                                await engine.manage(quotes, now_utc(), poll=False, persist_heartbeat=False)
                         finally:
                             poll.bars_task = None
                     bucket = bar_poll_bucket(at.timestamp())
@@ -1651,7 +1663,7 @@ async def _run_engine(store: Store, broker: Broker, provider, stop: asyncio.Even
             log.error("Engine operation failed (%s)", type(error).__name__)
         finally:
             s.heartbeat = now_utc()
-            engine.persist()
+            engine.persist(include_indicators=False)
             shadow.control(engine)
             shadow.tick(now_utc())
         if shutdown_deadline and not s.position and not s.order:
