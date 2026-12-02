@@ -60,11 +60,12 @@ class BiasIndicator:
     def restore(cls, settings: Settings, data: dict) -> BiasIndicator:
         result = cls(settings)
         result.bars.extend(Bar.model_validate(b) for b in data.get("bars", []))
-        result.vwaps.extend(data.get("vwaps", []))
+        samples = max(0, int(data.get("session_vwap_samples", 0)))
+        result.vwaps.extend(list(data.get("vwaps", []))[-samples:] if samples else [])
         result.ema = {int(k): v for k, v in data.get("ema", {}).items()}
         for key in ("tr_seed", "atr", "pv", "vol", "session", "highs", "lows", "seen", "session_vwap_samples"):
             if key in data:
-                setattr(result, key, data[key])
+                setattr(result, key, list(data[key]) if key in {"tr_seed", "highs", "lows"} else data[key])
         if {"session_highs", "session_lows", "session_pivot_window_size"} <= data.keys():
             result.session_highs = list(data["session_highs"])
             result.session_lows = list(data["session_lows"])
@@ -97,6 +98,7 @@ class BiasIndicator:
         session = (local - timedelta(hours=boundary)).date().isoformat()
         if session != self.session:
             self.session, self.pv, self.vol = session, 0, 0
+            self.vwaps.clear()
             self.session_vwap_samples = 0
             self.session_highs, self.session_lows = [], []
             self.session_pivot_window_size = 0

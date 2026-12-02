@@ -5,6 +5,7 @@ import json
 import os
 from contextlib import AsyncExitStack, contextmanager
 from contextvars import ContextVar
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Protocol
@@ -139,10 +140,13 @@ class AlpacaData:
             )
             response.raise_for_status()
             for symbol, q in response.json().get("quotes", {}).items():
-                result[symbol] = Quote(symbol=symbol, timestamp=q["t"], bid=q["bp"], ask=q["ap"],
+                try:
+                    result[symbol] = Quote(symbol=symbol, timestamp=q["t"], bid=q["bp"], ask=q["ap"],
                                        bid_size=q["bs"], ask_size=q["as"],
                                        quality="real" if self.option_feed == "opra" else "indicative",
                                        source="Alpaca OPRA" if self.option_feed == "opra" else "Alpaca indicative")
+                except (ValueError, TypeError, KeyError):
+                    continue
         return result
 
 
@@ -254,6 +258,16 @@ def auxiliary_data_read():
         _auxiliary_read.reset(token)
 
 
+@dataclass(eq=False)
+class ConnectionGeneration:
+    stack: AsyncExitStack = field(default_factory=AsyncExitStack)
+    ready: asyncio.Event = field(default_factory=asyncio.Event)
+    finished: asyncio.Event = field(default_factory=asyncio.Event)
+    session: ClientSession | None = None
+    task: asyncio.Task | None = None
+    error: str | None = None
+
+
 class RobinhoodData:
     name, quality = "Robinhood MCP", "real"
     ALLOWED = frozenset({"get_equity_historicals", "get_option_chains",
@@ -271,6 +285,8 @@ class RobinhoodData:
         self.connection_task: asyncio.Task | None = None
         self.connection_error: str | None = None
         self.connection_lock = asyncio.Lock()
+        self._generation: ConnectionGeneration | None = None
+        self._retiring: set[asyncio.Task] = set()
         self._exit_reads = 0
         self._pending_reconnect = None
         self.closed = False
@@ -295,87 +311,100 @@ class RobinhoodData:
         self.auth.interactive = self.interactive
 
     async def start(self):
-        async with self.connection_lock:
-            if self.closed:
-                raise RuntimeError("Robinhood provider is closed")
-            if self._pending_reconnect is self.session and self.session is not None and not self._exit_reads:
-                self._pending_reconnect = None
-                await self._disconnect_locked()
-            if self.session is not None and self.connection_task and not self.connection_task.done():
+        while True:
+            async with self.connection_lock:
+                if self.closed:
+                    raise RuntimeError("Robinhood provider is closed")
+                if self._pending_reconnect is self.session and self.session is not None and not self._exit_reads:
+                    await self._disconnect_locked()
+                generation = self._generation
+                if generation is None or generation.task is None or generation.task.done():
+                    self._retire_locked()
+                    generation = ConnectionGeneration()
+                    self._generation = generation
+                    self.stack, self.ready, self.finished = generation.stack, generation.ready, generation.finished
+                    self.connection_error, self._pending_reconnect = None, None
+                    generation.task = self.connection_task = asyncio.create_task(self._connection(generation))
+            # Only the owner has a handshake deadline. Caller cancellation cannot poison
+            # shared startup, and no connection lock is held across this wait.
+            await generation.ready.wait()
+            async with self.connection_lock:
+                if self.closed:
+                    raise RuntimeError("Robinhood provider is closed")
+                if self._generation is not generation:
+                    continue
+                if generation.error or generation.session is None:
+                    message = generation.error or "Robinhood connection unavailable"
+                    self._retire_locked()
+                    raise RuntimeError(message)
+                self.session = generation.session
                 return
-            if self.connection_task is None or self.connection_task.done():
-                self.stack = AsyncExitStack()
-                self.ready, self.finished = asyncio.Event(), asyncio.Event()
-                self.connection_error = None
-                self._pending_reconnect = None
-                self.connection_task = asyncio.create_task(self._connection())
-            try:
-                # A browser login can take several minutes; normal runtime connects cannot.
-                async with asyncio.timeout(380 if self.interactive else self.RPC_TIMEOUT + 10):
-                    await self.ready.wait()
-                if self.connection_error or self.session is None:
-                    raise RuntimeError(self.connection_error or "Robinhood connection unavailable")
-            except asyncio.CancelledError:
-                # The owner task exits its own AnyIO contexts. A canceled quote
-                # caller must not await that potentially slow cleanup before fallback.
-                self.finished.set()
-                self._pending_reconnect = self.session
-                raise
-            except BaseException:
-                await self._disconnect_locked()
-                raise
 
-    async def _connection(self):
-        # AnyIO task-group contexts must enter/exit in the same task, even when callers
-        # concurrently fetch bars and manage quotes in the engine's other tasks.
+    async def _connection(self, generation: ConnectionGeneration):
+        # Each owner captures its own resources. Old cleanup never mutates a new session.
         try:
-            async with self.stack:
-                client = await self.stack.enter_async_context(
-                    httpx.AsyncClient(auth=self.auth, timeout=20)
-                )
-                streams = await self.stack.enter_async_context(
-                    streamable_http_client(self.url, http_client=client)
-                )
-                self.session = await self.stack.enter_async_context(
-                    ClientSession(streams[0], streams[1], read_timeout_seconds=timedelta(
-                        seconds=360 if self.interactive else self.RPC_TIMEOUT
-                    ))
-                )
-                await self.session.initialize()
-                names, cursor = set(), None
-                for _ in range(10):
-                    listing = await self.session.list_tools(cursor=cursor)
-                    names.update(t.name for t in listing.tools)
-                    cursor = listing.nextCursor
-                    if not cursor:
-                        break
-                if not self.ALLOWED <= names:
-                    raise RuntimeError("Robinhood server lacks required read-only data tools")
-                self.ready.set()
-                await self.finished.wait()
+            async with generation.stack:
+                try:
+                    async with asyncio.timeout(380 if self.interactive else self.RPC_TIMEOUT + 10):
+                        client = await generation.stack.enter_async_context(
+                            httpx.AsyncClient(auth=self.auth, timeout=20))
+                        streams = await generation.stack.enter_async_context(
+                            streamable_http_client(self.url, http_client=client))
+                        generation.session = await generation.stack.enter_async_context(
+                            ClientSession(streams[0], streams[1], read_timeout_seconds=timedelta(
+                                seconds=360 if self.interactive else self.RPC_TIMEOUT)))
+                        await generation.session.initialize()
+                        names, cursor = set(), None
+                        for _ in range(10):
+                            listing = await generation.session.list_tools(cursor=cursor)
+                            names.update(t.name for t in listing.tools)
+                            cursor = listing.nextCursor
+                            if not cursor:
+                                break
+                        if not self.ALLOWED <= names:
+                            raise RuntimeError("Robinhood server lacks required read-only data tools")
+                except Exception as error:
+                    generation.error = f"Robinhood standalone connection failed ({type(error).__name__}); run robinhood-login"
+                    generation.ready.set()  # Publish failure before potentially slow cleanup.
+                    raise
+                if self._generation is generation:
+                    self.session = generation.session
+                generation.ready.set()
+                await generation.finished.wait()
         except Exception as error:
-            self.connection_error = f"Robinhood standalone connection failed ({type(error).__name__}); run robinhood-login or use Alpaca"
+            generation.error = generation.error or f"Robinhood standalone connection failed ({type(error).__name__}); run robinhood-login"
         finally:
-            self.session = None
-            self.ready.set()
+            generation.session = None
+            generation.ready.set()
+            if self._generation is generation:
+                self.session, self.connection_error = None, generation.error
+
+    def _retire_locked(self):
+        generation = self._generation
+        if generation is not None:
+            generation.finished.set()
+            generation.ready.set()
+            if generation.task is not None:
+                self._retiring.add(generation.task)
+                generation.task.add_done_callback(self._retiring.discard)
+                timer = asyncio.get_running_loop().call_later(self.CLOSE_TIMEOUT, generation.task.cancel)
+                generation.task.add_done_callback(lambda _task: timer.cancel())
+            self._generation = None
+        self.session, self.connection_task, self._pending_reconnect = None, None, None
 
     async def close(self):
         async with self.connection_lock:
             self.closed = True
-            await self._disconnect_locked()
+            self._retire_locked()
+            tasks = set(self._retiring)
+        if tasks:
+            _, pending = await asyncio.wait(tasks, timeout=self.CLOSE_TIMEOUT)
+            for task in pending:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
 
     async def _disconnect_locked(self):
-        self.finished.set()
-        if self.connection_task:
-            task = self.connection_task
-            try:
-                await asyncio.wait_for(asyncio.shield(task), self.CLOSE_TIMEOUT)
-            except TimeoutError:
-                task.cancel()
-                await asyncio.gather(task, return_exceptions=True)
-            finally:
-                self.connection_task = None
-                self.session = None
+        self._retire_locked()
 
     async def reset(self):
         """Recover a failed transport without interrupting an in-flight held-book read."""
@@ -544,16 +573,16 @@ class RobinhoodData:
                 operation="get_option_quotes", category="mapping_unavailable")
         if missing:
             # Rebuild mapping after engine restart using OCC strikes from known bot contracts.
-            discovered = set()
+            discovered: list[tuple[str, float, float]] = []
             for symbol in missing:
                 underlying = symbol[:-15]
                 if underlying not in SUPPORTED_SYMBOLS:
                     raise ValueError("Unsupported option underlying")
-                if underlying in discovered:
-                    continue
-                discovered.add(underlying)
                 strike = int(symbol[-8:]) / 1000
+                if symbol in self.ids or any(t == underlying and lo <= strike <= hi for t, lo, hi in discovered):
+                    continue
                 await self.contracts(strike, now_utc(), symbol=underlying)
+                discovered.append((underlying, *strike_bounds(strike, 5)))
         ids = {self.ids[s]: s for s in symbols if s in self.ids}
         result = {}
         identifiers = list(ids)
@@ -562,13 +591,16 @@ class RobinhoodData:
                 "instrument_ids": identifiers[offset:offset + 20],
             })
             for item in raw.get("results") or []:
-                q = item.get("quote") if item else None
-                if not q or q["instrument_id"] not in ids:
+                try:
+                    q = item.get("quote") if isinstance(item, dict) else None
+                    if not q or q["instrument_id"] not in ids:
+                        continue
+                    symbol = ids[q["instrument_id"]]
+                    result[symbol] = Quote(symbol=symbol, timestamp=q["updated_at"], bid=q["bid_price"],
+                                           ask=q["ask_price"], bid_size=q["bid_size"],
+                                           ask_size=q["ask_size"], quality="real", source=self.name)
+                except (ValueError, TypeError, KeyError):
                     continue
-                symbol = ids[q["instrument_id"]]
-                result[symbol] = Quote(symbol=symbol, timestamp=q["updated_at"], bid=q["bid_price"],
-                                       ask=q["ask_price"], bid_size=q["bid_size"],
-                                       ask_size=q["ask_size"], quality="real", source=self.name)
         return result
 
 

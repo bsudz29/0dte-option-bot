@@ -151,8 +151,8 @@ def test_session_vwap_counter_survives_restore_and_guards_cross_session_slope(ex
         assert original == bias
         assert bias.ready
         if i < 11:
-            # The raw source calculation still compares with the prior session here.
-            assert bias.vwap_slope > 0
+            # Slope now uses only this falling session; the alignment warmup remains.
+            assert bias.vwap_slope < 0
             assert entry_alignment(bias, current_bar(i)).status == "warming_up"
         else:
             assert bias.vwap_slope < 0
@@ -204,9 +204,10 @@ def test_pine_reference_survives_session_pivot_reset(session_filter):
     today = [b.model_copy(update={"timestamp": b.timestamp + timedelta(days=1)}) for b in history[:20]]
     first = indicator.update(today[0])
     assert not first.session_pivots_ready
-    assert (first.direction, first.conviction, first.structure_direction) == ("long", 1, "long")
-    assert (first.vwap_slope, first.last_pivot_low, first.last_pivot_high) == pytest.approx(
-        (-1.4051555615428697, 712.2766956904169, 712.614729091139), abs=1e-9, rel=0)
+    assert (first.direction, first.conviction, first.structure_direction) == ("long", 2, "long")
+    assert first.vwap_slope is None
+    assert (first.last_pivot_low, first.last_pivot_high) == pytest.approx(
+        (712.2766956904169, 712.614729091139), abs=1e-9, rel=0)
     for bar in today[1:]:
         result = indicator.update(bar)
     assert (result.direction, result.conviction, result.structure_direction) == ("short", 3, "short")

@@ -140,16 +140,16 @@ async def test_rpc_timeout_discards_session_and_next_read_reconnects(tmp_path, m
 async def test_initial_connection_failure_can_be_retried(tmp_path, monkeypatch):
     provider = RobinhoodData(tmp_path)
     count = 0
-    async def connection():
+    async def connection(generation):
         nonlocal count
         count += 1
         if count == 1:
-            provider.connection_error = 'simulated startup failure'
-            provider.ready.set()
+            generation.error = 'simulated startup failure'
+            generation.ready.set()
             return
-        provider.session = object()
-        provider.ready.set()
-        await provider.finished.wait()
+        generation.session = object()
+        generation.ready.set()
+        await generation.finished.wait()
     monkeypatch.setattr(provider, '_connection', connection)
     with pytest.raises(RuntimeError, match='startup failure'):
         await provider.start()

@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+import asyncio
 import gzip
 import json
 from collections import Counter, deque
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from time import monotonic
 
 from .broker import ReplayBroker
 from .engine import Engine
@@ -49,6 +51,18 @@ class ReplayStore:
         pass
 
 
+class BacktestInterrupted(RuntimeError):
+    pass
+
+
+def quote_interval_gap(quote: Quote | None, previous: datetime | None, at: datetime,
+                       max_age: int, *, for_exit: bool) -> bool:
+    """A newly received book cannot repair an already unobserved stale interval."""
+    return bool(previous is not None and at > previous and (
+        quote is None or not (quote.valid_for_exit if for_exit else quote.valid)
+        or not quote.fresh(at, max_age)))
+
+
 def timestamp(raw: str) -> datetime:
     result = datetime.fromisoformat(raw.replace("Z", "+00:00"))
     if result.tzinfo is None:
@@ -72,7 +86,7 @@ def dataset_records(path: Path):
 
 
 async def run_backtest(path: Path, config: Settings, *, latency_ms: int = 250,
-                       slippage: float = 0) -> dict:
+                       slippage: float = 0, stop: asyncio.Event | None = None) -> dict:
     if not 0 <= latency_ms <= 60000 or not 0 <= slippage <= 1:
         raise ValueError("Invalid latency/slippage")
     records = dataset_records(path)
@@ -107,8 +121,14 @@ async def run_backtest(path: Path, config: Settings, *, latency_ms: int = 250,
     equity_high, drawdown, exposure_seconds = 200.0, 0.0, 0.0
     coverage_gaps = 0
     signals: list[dict] = []
+    last_yield = monotonic()
 
     for number, record in records:
+        if number % 500 == 0 or monotonic() - last_yield >= .05:
+            await asyncio.sleep(0)
+            last_yield = monotonic()
+        if stop is not None and stop.is_set():
+            raise BacktestInterrupted("Backtest interrupted")
         at = timestamp(record["at"])
         if previous_at and at < previous_at:
             raise ValueError(f"Dataset is not chronologically ordered at line {number}")
@@ -116,15 +136,13 @@ async def run_backtest(path: Path, config: Settings, *, latency_ms: int = 250,
             exposure_seconds += (at - previous_at).total_seconds()
         first_at = first_at or at
         last_at = at
-        previous_at = at
         active_symbol = s.position.contract.symbol if s.position else s.order.symbol if s.order else None
+        interval_gap = False
+        for_exit = not (s.order and s.order.side == "buy")
+        max_age = (s.position.settings if s.position else config).quote_max_age_seconds
         if active_symbol:
-            active_quote = quotes.get(active_symbol)
-            max_age = (s.position.settings if s.position else config).quote_max_age_seconds
-            valid_book = active_quote and (active_quote.valid if s.order and s.order.side == "buy"
-                                          else active_quote.valid_for_exit)
-            if not valid_book or not active_quote or not active_quote.fresh(at, max_age):
-                coverage_gaps += 1
+            interval_gap = quote_interval_gap(quotes.get(active_symbol), previous_at, at, max_age, for_exit=for_exit)
+        previous_at = at
         if len(broker.orders) > 64:
             broker.orders = {k: o for k, o in broker.orders.items() if not o.terminal or (
                 s.order and k == s.order.client_id
@@ -137,6 +155,21 @@ async def run_backtest(path: Path, config: Settings, *, latency_ms: int = 250,
         quotes = {k: q for k, q in quotes.items() if k in contracts}
         kind = record["kind"]
         counts[kind] += 1
+        if kind == "quote":
+            q = Quote.model_validate(record["quote"])
+            if q.timestamp != at:
+                raise ValueError(f"Quote event time must equal quote timestamp at line {number}")
+            if q.symbol not in contracts:
+                raise ValueError(f"Quote precedes contract metadata at line {number}")
+            if q.quality != "real":
+                trusted_quotes = False
+                s.feed_quality = "synthetic"
+            quotes[q.symbol] = q
+        if active_symbol:
+            active_quote = quotes.get(active_symbol)
+            valid_book = active_quote and (active_quote.valid_for_exit if for_exit else active_quote.valid)
+            if interval_gap or not valid_book or not active_quote or not active_quote.fresh(at, max_age):
+                coverage_gaps += 1
         if kind == "contract":
             c = Contract.model_validate({"underlying": underlying, **record["contract"]})
             if c.underlying != underlying or c.symbol[:-15] != underlying:
@@ -147,18 +180,10 @@ async def run_backtest(path: Path, config: Settings, *, latency_ms: int = 250,
                 raise ValueError(f"Future-known contract at line {number}")
             contracts[c.symbol] = c
         elif kind == "quote":
-            q = Quote.model_validate(record["quote"])
-            if q.timestamp != at:
-                raise ValueError(f"Quote event time must equal quote timestamp at line {number}")
-            if q.symbol not in contracts:
-                raise ValueError(f"Quote precedes contract metadata at line {number}")
-            if q.quality != "real":
-                trusted_quotes = False
-                s.feed_quality = "synthetic"
-            quotes[q.symbol] = q
             order = s.order
+            working = broker.orders.get(order.client_id) if order else None
             valid_book = q.valid if order and order.side == "buy" else q.valid_for_exit
-            if (order and order.symbol == q.symbol and valid_book and not order.terminal
+            if (order and working and not working.terminal and order.symbol == q.symbol and valid_book
                 and at >= order.created_at + timedelta(milliseconds=latency_ms)):
                 price = q.ask + slippage if order.side == "buy" else q.bid - slippage
                 marketable = price <= order.limit_price + 1e-9 if order.side == "buy" else (

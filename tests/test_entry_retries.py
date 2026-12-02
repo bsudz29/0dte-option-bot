@@ -256,7 +256,7 @@ async def test_ambiguous_http_response_keeps_accepted_order_until_visible(
         await signal_bar(engine, contract, quote, at, 0)
     saved, _ = store.load()
     assert saved.order.status == "unknown" and not saved.reconciled
-    assert not saved.paused and not saved.entry_signal.retry_pending
+    assert saved.paused and not saved.entry_signal.retry_pending
     assert saved.order.client_id in broker.orders
     assert saved.order.signal_id == saved.entry_signal.id
 

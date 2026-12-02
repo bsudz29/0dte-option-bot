@@ -254,7 +254,8 @@ async def test_daily_candle_logging_survives_session_close(study):
     assert closed["status"] == "valid"
 
 
-async def test_new_shadow_quote_is_applied_before_declaring_a_coverage_gap(study):
+@pytest.mark.parametrize("elapsed_gap", [False, True])
+async def test_new_shadow_quote_cannot_hide_a_prior_stale_interval(study, elapsed_gap):
     feed = Feed(study)
     await feed.open()
     feed.runner.amend_exit_quotes(feed.start)
@@ -265,8 +266,8 @@ async def test_new_shadow_quote_is_applied_before_declaring_a_coverage_gap(study
     feed.runner.quotes[feed.symbol] = feed.runner.quotes[feed.symbol].model_copy(
         update={"timestamp": feed.start - timedelta(seconds=20)}
     )
+    if not elapsed_gap:
+        feed.runner.observed_at = feed.start + timedelta(seconds=.5)
     await feed.quote(0.5, 0.49, 0.5)
-    assert (
-        "Held contract or working order lacked a fresh executable quote"
-        not in feed.runner.active.reasons
-    )
+    assert ("Held contract or working order lacked a fresh executable quote"
+            in feed.runner.active.reasons) is elapsed_gap

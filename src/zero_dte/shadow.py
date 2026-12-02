@@ -7,7 +7,7 @@ from dataclasses import dataclass, field
 from datetime import date, datetime, time, timedelta
 from typing import cast
 
-from .backtest import ReplayStore
+from .backtest import ReplayStore, quote_interval_gap
 from .broker import ReplayBroker
 from .engine import Engine, EntrySetup, MinuteCoordinator
 from .feed_recovery import EXIT_QUOTE_POLICY
@@ -167,7 +167,7 @@ class PairedShadowRunner:
                          for i, day in enumerate(protocol.session_dates)}
         for session in self.sessions.values():
             start, end, _ = self._window(datetime.fromisoformat(session.day).replace(tzinfo=ET))
-            session.expected_minutes = int((end - start).total_seconds() // 60)
+            session.expected_minutes = max(0, int((end - start).total_seconds() // 60))
             session.enabled_symbols = tuple(protocol.baseline.enabled_symbols)
         self.active: Session | None = None
         self.contracts: dict[Symbol, list[Contract]] = {}
@@ -319,7 +319,7 @@ class PairedShadowRunner:
                 self.active = session
                 session.status = "active"
                 start, end, _ = self._window(opened)
-                session.expected_minutes = int((end - start).total_seconds() // 60)
+                session.expected_minutes = max(0, int((end - start).total_seconds() // 60))
                 session.enabled_symbols = tuple(self.protocol.baseline.enabled_symbols)
                 if day in self.exit_quote_amended_dates:
                     session.reasons.add("Exit quote policy amended during this session; comparison withheld")
@@ -505,8 +505,21 @@ class PairedShadowRunner:
 
     def _held_quote_coverage(self, at: datetime):
         if self.active:
-            for symbol in self.held_contracts():
-                if not self._real_book(self.quotes.get(symbol), at, for_exit=True):
+            for arm in self.arms.values():
+                state = arm.engine.state
+                symbol = state.position.contract.symbol if state.position else state.order.symbol if state.order else None
+                for_exit = not (state.order and state.order.side == "buy")
+                if symbol and not self._real_book(self.quotes.get(symbol), at, for_exit=for_exit):
+                    self.active.reasons.add("Held contract or working order lacked a fresh executable quote")
+
+    def _held_interval_coverage(self, at: datetime):
+        if self.active:
+            for arm in self.arms.values():
+                state = arm.engine.state
+                symbol = state.position.contract.symbol if state.position else state.order.symbol if state.order else None
+                settings = state.position.settings if state.position else state.settings
+                if symbol and quote_interval_gap(self.quotes.get(symbol), self.observed_at, at,
+                    settings.quote_max_age_seconds, for_exit=not (state.order and state.order.side == "buy")):
                     self.active.reasons.add("Held contract or working order lacked a fresh executable quote")
 
     async def _manage(self, arm: Arm, packet: ShadowPacket, updates: dict[str, Quote]):
@@ -541,6 +554,7 @@ class PairedShadowRunner:
         at = packet.observed_at
         if self.observed_at and at < self.observed_at:
             raise ValueError("Shadow observation clock regressed")
+        self._held_interval_coverage(at)
         gap = packet.sequence != self.last_sequence + 1 or packet.elapsed < self.elapsed
         self._calendar(at)
         self.observed_at, self.last_sequence, self.elapsed = at, packet.sequence, packet.elapsed
