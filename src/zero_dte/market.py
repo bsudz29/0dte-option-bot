@@ -11,7 +11,7 @@ from typing import Protocol
 
 import httpx
 from mcp import ClientSession
-from mcp.client.auth import OAuthClientProvider
+from mcp.client.auth import OAuthClientProvider, OAuthTokenError
 from mcp.client.streamable_http import streamable_http_client
 from mcp.shared.auth import OAuthClientInformationFull, OAuthClientMetadata, OAuthToken
 from pydantic import AnyUrl
@@ -183,6 +183,64 @@ class FileTokenStorage:
         self.write("client", client_info)
 
 
+class RobinhoodOAuthClient(OAuthClientProvider):
+    """Renew persisted grants on a 401 after the SDK discovers the trusted issuer.
+
+    The pinned SDK does not restore expiry when loading saved tokens, and its 401
+    path otherwise starts a browser grant even when a refresh token is available.
+    Keep discovery/issuer validation in the SDK; explicit login remains interactive.
+    """
+
+    interactive = False
+    _challenge_refresh: str | None = None
+
+    async def _perform_authorization(self) -> httpx.Request:
+        context, tokens = self.context, self.context.current_tokens
+        if (not self.interactive and context.can_refresh_token() and tokens is not None
+            and context.client_metadata.scope in {None, tokens.scope}):
+            metadata = context.oauth_metadata
+            if (metadata is None or str(metadata.issuer) != context.server_url
+                or str(metadata.token_endpoint) != "https://api.robinhood.com/oauth2/token/"):
+                raise OAuthTokenError("Robinhood refresh metadata is not trusted; login required")
+            self._challenge_refresh = tokens.refresh_token
+            return await self._refresh_token()
+        return await super()._perform_authorization()
+
+    async def _accept_refresh(self, response: httpx.Response):
+        if response.status_code != 200:
+            # OAuth error bodies can contain credentials; never include them in logs.
+            raise OAuthTokenError(f"Robinhood renewal failed (HTTP {response.status_code}); login may be required")
+        try:
+            tokens = OAuthToken.model_validate_json(await response.aread())
+        except ValueError:
+            raise OAuthTokenError("Robinhood returned an invalid renewal response") from None
+        if not tokens.access_token or (tokens.expires_in is not None and tokens.expires_in <= 0):
+            raise OAuthTokenError("Robinhood returned an unusable renewal token")
+        previous = self.context.current_tokens
+        if previous is not None:
+            # A refresh response need not rotate the refresh token or repeat scope.
+            tokens.refresh_token = tokens.refresh_token or previous.refresh_token
+            tokens.scope = tokens.scope if tokens.scope is not None else previous.scope
+        await self.context.storage.set_tokens(tokens)
+        self.context.current_tokens = tokens
+        self.context.update_token_expiry(tokens)
+
+    async def _handle_token_response(self, response: httpx.Response) -> None:
+        if self._challenge_refresh is None:
+            await super()._handle_token_response(response)
+            return
+        try:
+            await self._accept_refresh(response)
+        finally:
+            self._challenge_refresh = None
+
+    async def _handle_refresh_response(self, response: httpx.Response) -> bool:
+        if response.status_code != 200:
+            return await super()._handle_refresh_response(response)
+        await self._accept_refresh(response)
+        return True
+
+
 _auxiliary_read = ContextVar("auxiliary_market_read", default=False)
 
 
@@ -223,7 +281,7 @@ class RobinhoodData:
 
         # Only this official server is permitted; avoid sending tokens to configurable hosts.
         self.url = "https://agent.robinhood.com/mcp/trading"
-        self.auth = OAuthClientProvider(
+        self.auth = RobinhoodOAuthClient(
             server_url=self.url,
             client_metadata=OAuthClientMetadata(
                 client_name="SPY paper bot market data", redirect_uris=[AnyUrl("http://localhost:8765/callback")],
@@ -234,6 +292,7 @@ class RobinhoodData:
             redirect_handler=redirect_handler or login_required,
             callback_handler=callback_handler or login_required,
         )
+        self.auth.interactive = self.interactive
 
     async def start(self):
         async with self.connection_lock:

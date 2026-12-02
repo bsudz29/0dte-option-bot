@@ -235,8 +235,14 @@ visible separately from the latest trade price.
 Robinhood data calls time out after 20s and the next read opens a fresh OAuth session.
 The engine also cancels historical requests lasting over 45s, marks the feed disconnected,
 and retries. Inspect the last bar time as well as heartbeat: a healthy heartbeat alone
-does not establish a fresh market feed. An OAuth expiration requiring consent still needs
-`robinhood-login`; never paste tokens into logs or GitHub.
+does not establish a fresh market feed. A saved access token rejected with HTTP 401
+is renewed using its existing refresh grant after the SDK verifies the advertised
+issuer and the adapter checks Robinhood's official token endpoint. This also covers
+tokens loaded after a process restart, whose expiry the pinned SDK does not restore.
+Renewal retains the existing refresh token and scope when the response omits them;
+rotated tokens are saved atomically with private permissions. Error bodies are not logged.
+Revoked/missing refresh grants, changed scopes or an explicit `robinhood-login` still
+require interactive consent. Never paste tokens into logs or GitHub.
 
 Contract discovery omits the upstream `tradability` query parameter: it has returned
 empty results for valid SPY chains. The adapter still requires each returned instrument
