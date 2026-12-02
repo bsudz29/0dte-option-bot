@@ -151,7 +151,13 @@ export function EntryActivity({data}: {data: Snapshot}) {
     {!(data.operational_events?.length) ? <p>No operational diagnostics recorded.</p> :
       <ol>{data.operational_events.map(event => {
         const detail = event.payload && typeof event.payload === 'object' ? event.payload as Record<string, unknown> : {};
-        const description = [detail.symbol, detail.reason ?? detail.category ?? detail.status].filter(value => typeof value === 'string').join(' · ');
+        const text = (key: string) => typeof detail[key] === 'string' ? (detail[key] as string).trim() : '';
+        const subject = text('symbol') || text('selected');
+        const reason = text('reason') || text('status') || text('category') || text('action');
+        const metadata = event.kind === 'exit_quote_fallback' ? text('quality')
+          : ['unknown_order_recovered', 'external_close_imported'].includes(event.kind)
+            ? text('client_id') || text('broker_id') : '';
+        const description = [subject, reason, metadata].filter(Boolean).join(' · ');
         return <li key={event.id}><strong>{event.kind.replaceAll('_', ' ')}</strong> · <time>{stamp(event.created_at)}</time>{description && <p>{description}</p>}</li>;
       })}</ol>}
   </section></>;

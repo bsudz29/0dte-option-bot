@@ -92,10 +92,14 @@ export function useBrowserSound(session: string | null) {
     const fresh: NotificationEvent[] = [];
     for (const event of events) {
       if (seen.current.has(event.id)) continue;
-      seen.current.add(event.id);
       const time = Date.parse(event.timestamp);
-      if (continuous && active.current && ctx?.state === 'running' && Object.hasOwn(pitches, event.kind)
-          && time >= armedAt.current && time >= server - 10_000 && time <= server) fresh.push(event);
+      const eligible = continuous && active.current && ctx?.state === 'running'
+        && Object.hasOwn(pitches, event.kind) && Number.isFinite(time)
+        && time >= armedAt.current && time >= server - 10_000;
+      // Keep bounded future events eligible for the next frame, without ever playing early.
+      if (eligible && time > server && time <= server + 2000) continue;
+      seen.current.add(event.id);
+      if (eligible && time <= server) fresh.push(event);
     }
     // The server retains at most 100 IDs. Keep a second window to deduplicate overlapping snapshots.
     if (seen.current.size > 300) seen.current = new Set([...seen.current].slice(-200));

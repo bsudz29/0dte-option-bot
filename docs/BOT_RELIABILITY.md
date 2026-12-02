@@ -127,6 +127,12 @@ healthy observations send recovery through the existing hosted watchdog, which d
 down/up notifications. Only fixed health codes leave the Pi; no symbols, order identities,
 prices, balances, raw errors or credentials enter external messages.
 
+Dashboard settings rejections clear only the submitted-settings marker and retain
+newer user edits. Browser chimes defer otherwise eligible events up to two seconds
+ahead of server time until their actual timestamp; history, reconnect backlog and
+larger clock skew remain silent. Operational descriptions use nonempty status/reason
+fallbacks and show selected-market, quote-quality and recovery correlation context.
+
 ## Entry controls and replay follow-ups
 
 Live entry quote selection and the account read run in one bounded background task,
